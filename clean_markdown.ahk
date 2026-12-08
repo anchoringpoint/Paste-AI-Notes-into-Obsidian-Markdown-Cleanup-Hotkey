@@ -68,7 +68,8 @@ RunMarkdownCleaner(text, ByRef cleaned) {
         file.Write(text)
         file.Close()
 
-        command := "python.exe " QuoteArg(A_ScriptDir "\clean_md.py") " " QuoteArg(input) " " QuoteArg(output)
+        python := A_Args.Length() ? A_Args[1] : "python.exe"
+        command := QuoteArg(python) " " QuoteArg(A_ScriptDir "\clean_md.py") " " QuoteArg(input) " " QuoteArg(output)
         RunWait, %command%, %A_ScriptDir%, Hide UseErrorLevel
         if (ErrorLevel != 0 || !FileExist(output))
             return false
