@@ -44,3 +44,14 @@ python clean_md.py --help
 ```
 
 Input encoding is detected automatically for common UTF-8 and legacy Windows files. Output defaults to UTF-8 with a BOM. Use `--repair-mojibake` only when the input already contains garbled Chinese text.
+
+## Related AI tools
+
+The four tools also work together. Send video subtitles to an AI chat, assemble your prompt, check your Gemini quota, and save the answer in Obsidian.
+
+| Step | Tool | What it does | Install |
+| --- | --- | --- | --- |
+| 1 · Extract subtitles | [VideoCaptioner-Links](https://github.com/anchoringpoint/VideoCaptioner-Links) | Copy or export subtitles from Bilibili and YouTube | [Release ZIP](https://github.com/anchoringpoint/VideoCaptioner-Links/releases/latest) |
+| 2 · Build a prompt | [ai-prompt-atom-combiner](https://github.com/anchoringpoint/ai-prompt-atom-combiner) | Combine reusable prompt rules in AI chat pages | [Greasy Fork](https://greasyfork.org/en/scripts/609589) |
+| 3 · Check usage | [gemini-quota-monitor](https://github.com/anchoringpoint/gemini-quota-monitor) | See quotas and reset countdowns in Gemini | [Release ZIP](https://github.com/anchoringpoint/gemini-quota-monitor/releases/latest) |
+| 4 · Save notes | [Paste AI Notes into Obsidian](https://github.com/anchoringpoint/Paste-AI-Notes-into-Obsidian-Markdown-Cleanup-Hotkey) | Clean copied AI answers with a Windows hotkey and paste them into Obsidian | [Installer ZIP](https://github.com/anchoringpoint/Paste-AI-Notes-into-Obsidian-Markdown-Cleanup-Hotkey/archive/refs/heads/main.zip) |
