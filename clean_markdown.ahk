@@ -1,0 +1,121 @@
+﻿#NoEnv
+#SingleInstance Force
+#MaxThreadsPerHotkey 1
+#InstallKeybdHook
+SendMode Input
+SetWorkingDir %A_ScriptDir%
+
+^!m::
+    window := WinExist("A")
+    KeyWait, m
+    KeyWait, Ctrl
+    KeyWait, Alt
+    if WinActive("ahk_id " window)
+        CleanSelectionOrClipboard(window)
+return
+
+CleanSelectionOrClipboard(window) {
+    WinGet, app, ProcessName, ahk_id %window%
+    clipboardText := ReadClipboardText()
+    selection := ""
+    ; 这些编辑器在没有选区时也可能用 Ctrl+C 复制当前行。
+    if (!RegExMatch(app, "i)^(Obsidian|Code|Code - Insiders|Cursor|Windsurf|VSCodium)\.exe$")
+        || HasTextSelection()) {
+        savedClipboard := ClipboardAll
+        Clipboard := ""
+        Send ^c
+        ClipWait, 0.7
+        if !ErrorLevel
+            selection := ReadClipboardText()
+        Clipboard := savedClipboard
+    }
+
+    replaceSelection := selection != ""
+    source := replaceSelection ? selection : clipboardText
+    if (source = "")
+        return
+
+    sequence := DllCall("GetClipboardSequenceNumber", "UInt")
+    if !RunMarkdownCleaner(source, cleaned) {
+        MsgBox, 16, Markdown 清理, 清理失败，请检查 Python 和 clean_md.py。
+        return
+    }
+    ; Python 为文档补末尾换行，替换行内选区时保留原选区的结尾。
+    if (replaceSelection && !RegExMatch(selection, "[\r\n]$"))
+        cleaned := RTrim(cleaned, "`r`n")
+    if (cleaned = "" || DllCall("GetClipboardSequenceNumber", "UInt") != sequence)
+        return
+    Clipboard := cleaned
+    if (replaceSelection && WinActive("ahk_id " window))
+        Send ^v
+}
+
+ReadClipboardText() {
+    ; CF_UNICODETEXT。剪贴板只有图片或文件时保留原数据。
+    return DllCall("IsClipboardFormatAvailable", "UInt", 13) ? Clipboard : ""
+}
+
+RunMarkdownCleaner(text, ByRef cleaned) {
+    VarSetCapacity(tempName, 520, 0)
+    if !DllCall("GetTempFileNameW", "WStr", A_Temp, "WStr", "mdc", "UInt", 0, "Ptr", &tempName)
+        return false
+    input := StrGet(&tempName, "UTF-16")
+    output := input ".md"
+    try {
+        file := FileOpen(input, "w", "UTF-8")
+        if !IsObject(file)
+            return false
+        file.Write(text)
+        file.Close()
+
+        command := "python.exe " QuoteArg(A_ScriptDir "\clean_md.py") " " QuoteArg(input) " " QuoteArg(output)
+        RunWait, %command%, %A_ScriptDir%, Hide UseErrorLevel
+        if (ErrorLevel != 0 || !FileExist(output))
+            return false
+        FileRead, cleaned, *P65001 %output%
+        return !ErrorLevel
+    } finally {
+        FileDelete, %input%
+        FileDelete, %output%
+    }
+}
+
+QuoteArg(path) {
+    return Chr(34) path Chr(34)
+}
+
+HasTextSelection() {
+    ; UI Automation 的 TextPattern 区分真实选区和长度为零的光标范围。
+    static automation := ComObjCreate("{FF48DBA4-60EF-4201-AA87-54103EEF594E}", "{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}")
+    element := pattern := ranges := 0
+    try {
+        if (!automation || DllCall(UiaMethod(automation, 8), "Ptr", automation, "Ptr*", element) != 0 || !element) ; GetFocusedElement
+            return false
+        VarSetCapacity(textPatternIid, 16, 0)
+        DllCall("ole32\CLSIDFromString", "WStr", "{32EBA289-3583-42C9-9C59-3B6D9A1E9B6A}", "Ptr", &textPatternIid)
+        if (DllCall(UiaMethod(element, 14), "Ptr", element, "Int", 10014, "Ptr", &textPatternIid, "Ptr*", pattern) != 0 || !pattern) ; GetCurrentPatternAs
+            return false
+        if (DllCall(UiaMethod(pattern, 5), "Ptr", pattern, "Ptr*", ranges) != 0 || !ranges) ; GetSelection
+            return false
+        if (DllCall(UiaMethod(ranges, 3), "Ptr", ranges, "Int*", count) != 0) ; Length
+            return false
+        Loop, %count% {
+            range := 0
+            if (DllCall(UiaMethod(ranges, 4), "Ptr", ranges, "Int", A_Index - 1, "Ptr*", range) != 0 || !range) ; GetElement
+                continue
+            result := DllCall(UiaMethod(range, 5), "Ptr", range, "Int", 0, "Ptr", range, "Int", 1, "Int*", distance) ; CompareEndpoints
+            ObjRelease(range)
+            if (result = 0 && distance != 0)
+                return true
+        }
+        return false
+    } finally {
+        for _, pointer in [ranges, pattern, element]
+            if pointer
+                ObjRelease(pointer)
+    }
+}
+
+UiaMethod(pointer, method) {
+    return NumGet(NumGet(pointer + 0, "Ptr"), method * A_PtrSize, "Ptr")
+}

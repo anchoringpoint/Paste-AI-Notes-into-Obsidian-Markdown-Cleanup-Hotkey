@@ -1,0 +1,462 @@
+# -*- coding: utf-8 -*-
+"""清理 Markdown：仅保留表格前后的空行，并把引用块内的表格移出引用。
+
+直接运行：python clean_md.py
+默认读 C:/Users/Public/md_input.txt，输出 C:/Users/Public/md_output.txt。
+也可传入输入、输出路径：python clean_md.py input.md output.md
+
+删除表格之外的多余空行；表格前后各补一个空行（若前后有内容）。
+含空白单元格的行（例如 |  | 或 |  |  |）必须逐字保留，避免空表头消失。
+不使用 HTML 注释作为分隔符；保留可选的乱码修复参数 --repair-mojibake。
+自动修复 Obsidian 中粗体与中文标点紧贴时出现的错配，并还原转义列表中的格式。
+"""
+
+from __future__ import annotations
+
+import argparse
+import codecs
+import re
+import string
+import unicodedata
+from pathlib import Path
+
+DEFAULT_INPUT = Path("C:/Users/Public/md_input.txt")
+DEFAULT_OUTPUT = Path("C:/Users/Public/md_output.txt")
+
+FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+THEMATIC_DASH = re.compile(r"^[ \t]{0,3}-{3,}[ \t]*$")
+SPACER_ENTITY = re.compile(r"^[ \t]*(?:&#x20;|&#32;|&nbsp;)[ \t]*$", re.I)
+LIST_MARKER = re.compile(r"^[ \t]*(?:[-+*]|[0-9]{1,9}[.)])[ \t]+")
+EXPORTED_LIST = re.compile(r"^(?P<indent>(?:[ \t]|&#x20;|&#32;)*)\\\*(?=[ \t])", re.I)
+SPACE_ENTITY = re.compile(r"&#(?:x20|32);", re.I)
+INLINE_LITERAL = re.compile(
+    r"(?<![\\`])(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)"
+    r"|(?P<export_code>(?<![\\`])\\`[^`]+?(?<!\\)\\`(?!`))"
+    r"|(?P<math>(?<![\\$])(?P<dollars>\${1,2})(?!\$)(?:\\.|[^$\\])+?(?<!\$)(?P=dollars)(?!\$))"
+    r"|\[\[[^\]\n]*\]\]|\]\((?:\\.|[^()\\]|\([^()]*\))*\)"
+    r"|%%.*?%%|<!--.*?-->|<[^<>\n]*>"
+)
+BOLD_MARKER = re.compile(r"(?<![\\*])\*\*(?!\*)")
+EXPORTED_BOLD_MARKER = re.compile(r"(?<![\\*])(?:\\\*){2}(?!\*|\\\*)")
+CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\U00020000-\U000323af]")
+
+
+def is_punctuation(char: str) -> bool:
+    return bool(char) and (
+        char in string.punctuation or unicodedata.category(char)[0] in "PS"
+    )
+
+
+def normalize_obsidian_inline(body: str, exported: bool) -> str:
+    """修复粗体边界，跳过行内代码、公式及链接目标中的字面星号。"""
+    literals = list(INLINE_LITERAL.finditer(body))
+    masked = list(body)
+    edits: list[tuple[int, int, str]] = []
+    for literal in literals:
+        start, end = literal.span()
+        masked[start:end] = "x" * (end - start)
+        if exported and literal.lastgroup == "export_code":
+            edits.append((start, end, "`" + literal[0][2:-2] + "`"))
+        if exported and literal.lastgroup == "math":
+            # 导出内容把 LaTeX 的百分号转义重复了一层。
+            formula = re.sub(r"(?<!\\)\\\\(?=%)", lambda _: "\\", literal[0])
+            if formula != literal[0]:
+                edits.append((start, end, formula))
+
+    marker_pattern = EXPORTED_BOLD_MARKER if exported else BOLD_MARKER
+    markers = list(marker_pattern.finditer("".join(masked)))
+    for opening, closing in zip(markers[::2], markers[1::2]):
+        start, inner_start = opening.span()
+        inner_end, end = closing.span()
+        content = body[inner_start:inner_end]
+        stripped = content.strip()
+        if not stripped or stripped.strip("* ") == "":
+            continue
+        # 单行有多组原生标记时，避免吞掉合法的相邻或嵌套粗体边界。
+        if not exported and len(markers) > 2 and stripped != content:
+            continue
+
+        before = body[start - 1:start] if start else ""
+        after = body[end:end + 1]
+        open_end = inner_start + len(content) - len(content.lstrip())
+        close_start = inner_start + len(content.rstrip())
+        leading = body[inner_start:open_end] if before and not before.isspace() else ""
+        trailing = body[close_start:inner_end] if after and not after.isspace() else ""
+        # 标记内侧是标点、外侧紧贴文字时，CommonMark 可能把开闭标记配错。
+        if CJK.search(before + stripped + after):
+            if is_punctuation(stripped[0]) and before and not (before.isspace() or is_punctuation(before)):
+                leading = leading or " "
+            if is_punctuation(stripped[-1]) and after and not (after.isspace() or is_punctuation(after)):
+                trailing = trailing or " "
+
+        open_replacement = leading + "**"
+        close_replacement = "**" + trailing
+        if body[start:open_end] != open_replacement:
+            edits.append((start, open_end, open_replacement))
+        if body[close_start:end] != close_replacement:
+            edits.append((close_start, end, close_replacement))
+
+    for start, end, replacement in sorted(edits, reverse=True):
+        body = body[:start] + replacement + body[end:]
+    return body
+
+
+def quote_parts(line: str) -> tuple[int, str]:
+    """返回引用层数和去掉引用标记后的内容；不修改原始行。"""
+    depth = 0
+    rest = line
+    while True:
+        match = re.match(r"^[ ]{0,3}>[ \t]?", rest)
+        if not match:
+            return depth, rest
+        depth += 1
+        rest = rest[match.end():]
+
+
+def is_empty_cell_row(line: str) -> bool:
+    """识别只有空白单元格的表格行：|  |、|  |  |、> |  |。
+
+    这种行绝不是空行；空格属于 Markdown 单元格原文，不能删除或 trim。
+    """
+    _, body = quote_parts(line)
+    return bool(re.fullmatch(r"[ \t]*\|(?:[ \t]*\|)+[ \t]*", body))
+
+
+def is_blank(line: str) -> bool:
+    _, body = quote_parts(line)
+    return not body.strip() and not is_empty_cell_row(line)
+
+
+def is_table_separator(line: str) -> bool:
+    """兼容普通表格和 > 引用表格，例如 | :--- | ---: |。"""
+    _, body = quote_parts(line)
+    body = body.strip()
+    if "|" not in body:
+        return False
+    columns = [item.strip() for item in body.strip("|").split("|")]
+    return len(columns) >= 1 and all(
+        re.fullmatch(r":?-{3,}:?", col) for col in columns
+    )
+
+
+def is_table_row(line: str) -> bool:
+    _, body = quote_parts(line)
+    return bool(re.search(r"(?<!\\)\|", body)) and body.strip() != ""
+
+
+def protected_lines(lines: list[str]) -> list[bool]:
+    """标记 YAML、围栏代码及独立的 Obsidian 公式和注释块。"""
+    protected = [False] * len(lines)
+    yaml_end = None
+    if lines and lines[0].lstrip("\ufeff").strip() == "---":
+        for i in range(1, len(lines)):
+            if lines[i].strip() in ("---", "..."):
+                yaml_end = i
+                break
+    if yaml_end is not None:
+        for i in range(yaml_end + 1):
+            protected[i] = True
+
+    fence_char = None
+    fence_width = 0
+    fence_depth = 0
+    fence_in_list = False
+    list_depth = None
+    block_end = None
+    for i, line in enumerate(lines):
+        if protected[i]:
+            continue
+        depth, body = quote_parts(line)
+        if fence_char is not None:
+            protected[i] = True
+            if fence_in_list:
+                body = body.lstrip(" \t")
+            if depth == fence_depth and re.fullmatch(
+                rf"[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_width},}}[ \t]*",
+                body,
+            ):
+                fence_char = None
+            continue
+
+        if block_end is not None:
+            protected[i] = True
+            if block_end in body:
+                block_end = None
+            continue
+
+        block_marker = body.strip()
+        if block_marker in ("$$", "%%", "<!--"):
+            protected[i] = True
+            block_end = "-->" if block_marker == "<!--" else block_marker
+            continue
+
+        # 列表内的代码围栏可能出现在列表标记后，或缩进四个以上空格。
+        list_item = LIST_MARKER.match(body)
+        indented = body.startswith((" ", "\t"))
+        if list_item:
+            list_depth = depth
+        elif body.strip() and (not indented or depth != list_depth):
+            list_depth = None
+        fence_body = body[list_item.end():] if list_item else body
+        if list_depth == depth:
+            fence_body = fence_body.lstrip(" \t")
+
+        match = FENCE_OPEN.match(fence_body)
+        if match and (match.group(1)[0] == "~" or "`" not in match.group(2)):
+            protected[i] = True
+            fence_char = match.group(1)[0]
+            fence_width = len(match.group(1))
+            fence_depth = depth
+            fence_in_list = list_depth == depth
+
+    return protected
+
+
+OLD_BOUNDARY = "<!-- -->"  # 兼容清除旧版本自动插入的分隔注释
+
+
+def normalize_lines(text: str) -> tuple[list[str], list[bool]]:
+    """移除已有空行和旧版本生成的分隔注释；表格空行稍后统一补回。"""
+    original = text.splitlines()
+    protected = protected_lines(original)
+    lines: list[str] = []
+    flags: list[bool] = []
+    list_depth = None
+
+    for i, line in enumerate(original):
+        depth, body = quote_parts(line)
+        if protected[i]:
+            lines.append(line)
+            flags.append(True)
+            continue
+
+        # 只删除真正的空行；|  |、|  |  | 这样的空白单元格必须原样保留。
+        # 即使它出现在表格第一行（空表头），也不能把它当作空行。
+        if not is_empty_cell_row(line) and (
+            is_blank(line) or SPACER_ENTITY.fullmatch(body) or line.strip() == OLD_BOUNDARY
+        ):
+            continue
+
+        # 上一版会删除独立 --- 分割线，沿用这个行为，但不删 YAML/Setext 标题。
+        if depth == 0 and THEMATIC_DASH.fullmatch(line):
+            previous = original[i - 1] if i else ""
+            _, previous_body = quote_parts(previous)
+            is_setext_heading = (
+                bool(previous_body.strip())
+                and quote_parts(previous)[0] == 0
+                and not previous_body.lstrip().startswith(("#", "-", "+", "*", "|", "`", "~"))
+            )
+            if not is_setext_heading:
+                continue
+
+        prefix = line[:len(line) - len(body)]
+        escaped_bullet = EXPORTED_LIST.match(body)
+        exported = bool(escaped_bullet and (
+            SPACE_ENTITY.search(escaped_bullet["indent"])
+            or len(EXPORTED_BOLD_MARKER.findall(body)) >= 2
+        ))
+        if exported and escaped_bullet:
+            body = SPACE_ENTITY.sub(" ", escaped_bullet["indent"]) + "*" + body[escaped_bullet.end():]
+
+        # 列表行末的反斜杠在下一个列表项或空白行之前没有内容可换行。
+        next_line = original[i + 1] if i + 1 < len(original) else ""
+        next_depth, next_body = quote_parts(next_line)
+        followed_by_blank = not next_body.strip() or bool(SPACER_ENTITY.fullmatch(next_body))
+        exported_list_break = exported and depth == next_depth and EXPORTED_LIST.match(next_body)
+        list_item = LIST_MARKER.match(body)
+        if (
+            list_item
+            and body.rstrip().endswith("\\")
+            and not body.rstrip().endswith("\\\\")
+            and (followed_by_blank or exported_list_break)
+        ):
+            body = body.rstrip()[:-1].rstrip()
+
+        indented = body.startswith(("    ", "\t"))
+        if exported or not indented or list_depth == depth:
+            if "**" in body or exported:
+                body = normalize_obsidian_inline(body, exported)
+        if list_item and (exported or not indented or list_depth == depth):
+            list_depth = depth
+        elif not body.startswith((" ", "\t")) or depth != list_depth:
+            list_depth = None
+
+        lines.append(prefix + body)
+        flags.append(False)
+
+    return lines, flags
+
+
+def find_tables(lines: list[str], protected: list[bool]) -> tuple[set[int], set[int], set[int]]:
+    """找出每张表的表头、行范围及末行；不碰围栏代码块。"""
+    starts: set[int] = set()
+    indices: set[int] = set()
+    ends: set[int] = set()
+    i = 0
+    while i + 1 < len(lines):
+        depth, _ = quote_parts(lines[i])
+        next_depth, _ = quote_parts(lines[i + 1])
+        if (
+            not protected[i]
+            and not protected[i + 1]
+            and depth == next_depth
+            and is_table_row(lines[i])
+            and is_table_separator(lines[i + 1])
+        ):
+            starts.add(i)
+            j = i + 2
+            while (
+                j < len(lines)
+                and not protected[j]
+                and quote_parts(lines[j])[0] == depth
+                and is_table_row(lines[j])
+            ):
+                # 归一化移除了两张相邻表格之间的旧空行；如果后面紧跟
+                # “表头 + 分隔行”，应视为下一张表，而不是当前表的数据行。
+                if (
+                    j + 1 < len(lines)
+                    and not protected[j + 1]
+                    and quote_parts(lines[j + 1])[0] == depth
+                    and is_table_separator(lines[j + 1])
+                ):
+                    break
+                j += 1
+            indices.update(range(i, j))
+            ends.add(j - 1)
+            i = j
+        else:
+            i += 1
+    return starts, indices, ends
+
+
+def clean_markdown(text: str) -> str:
+    """把引用内的表格独立提取，并且只在表格前后添加一个空行。"""
+    if not text.strip():
+        return ""
+
+    lines, protected = normalize_lines(text)
+    starts, table_lines, ends = find_tables(lines, protected)
+    out: list[str] = []
+
+    for i, line in enumerate(lines):
+        if i in starts and out and out[-1] != "":
+            # 表格前强制结束此前的引用块、列表或正文。
+            out.append("")
+
+        depth, body = quote_parts(line)
+        if i in table_lines and depth > 0:
+            # 只有表格移出引用块；表格之外的文字保留原有 >。
+            line = body
+
+        out.append(line)
+        if i in ends and i + 1 < len(lines):
+            # 表格后补空行，确保后面的引用、列表、正文不会粘进表格。
+            out.append("")
+
+    return "\n".join(out) + "\n" if out else ""
+
+
+def read_source(path: Path, input_encoding: str) -> tuple[str, str]:
+    """优先严格按 UTF-8 读取，也兼容旧版 Windows 保存的 GB18030/UTF-16。"""
+    data = path.read_bytes()
+    if input_encoding != "auto":
+        return data.decode(input_encoding), input_encoding
+
+    if data.startswith(codecs.BOM_UTF8):
+        return data.decode("utf-8-sig"), "utf-8-sig"
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16"), "utf-16"
+
+    try:
+        return data.decode("utf-8"), "utf-8"
+    except UnicodeDecodeError:
+        # 旧版中文 Windows 下，“ANSI”文本常用 GBK/GB18030。
+        # 这里仅在严格 UTF-8 解码失败时才回退，不会主动更改正常中文。
+        try:
+            return data.decode("gb18030"), "gb18030"
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                "无法自动识别输入编码，请用 --input-encoding 明确指定（如 gbk）。"
+            ) from exc
+
+
+def repair_utf8_read_as_gbk(text: str) -> tuple[str, int]:
+    """可选：尝试逆转“UTF-8 字节被误按 GBK 打开”造成的可逆乱码。
+
+    仅在用户指定 --repair-mojibake 时运行。只转换能完整逆转，且恢复
+    后高位字符数量明显减少的行；若已有 �（解码替换符），无法保证恢复。
+    """
+    markers = ("锛", "锟", "鏄", "鐨", "鍙", "涓", "鑳", "鎴", "鍚", "澶")
+    result = []
+    repairs = 0
+
+    for line in text.splitlines(keepends=True):
+        restored = None
+        old_high_chars = sum(ord(ch) > 127 for ch in line)
+        if old_high_chars < 3:
+            result.append(line)
+            continue
+
+        for legacy_encoding in ("gbk", "gb18030"):
+            try:
+                candidate = line.encode(legacy_encoding).decode("utf-8")
+            except UnicodeError:
+                continue
+            candidate_high_chars = sum(ord(ch) > 127 for ch in candidate)
+            before = sum(line.count(mark) for mark in markers)
+            after = sum(candidate.count(mark) for mark in markers)
+            # 错误解码的中文通常占用约 1.5 倍的汉字字符数。
+            # 需同时满足严格回译和明显的异常减少，不处理含 � 的行。
+            if ("�" not in line and "�" not in candidate
+                    and candidate_high_chars > 0
+                    and (candidate_high_chars * 5 <= old_high_chars * 4)
+                    and after <= before):
+                restored = candidate
+                break
+        result.append(restored if restored is not None else line)
+        repairs += restored is not None
+
+    return "".join(result), repairs
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="清理 Markdown 表格和空行，并修复 Obsidian 粗体格式")
+    parser.add_argument("input", nargs="?", type=Path, default=DEFAULT_INPUT)
+    parser.add_argument("output", nargs="?", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument(
+        "--input-encoding",
+        default="auto",
+        help="输入编码，默认 auto（UTF-8/BOM/GB18030）；可指定 gbk、utf-8-sig 等",
+    )
+    parser.add_argument(
+        "--output-encoding",
+        default="utf-8-sig",
+        help="输出编码，默认 utf-8-sig（带 BOM）；也可指定 utf-8 或 gb18030",
+    )
+    parser.add_argument(
+        "--repair-mojibake",
+        action="store_true",
+        help="仅在输入内容已经乱码时，尝试修复 UTF-8 被误按 GBK 读取导致的乱码",
+    )
+    args = parser.parse_args()
+
+    if not args.input.is_file():
+        parser.error(f"输入文件不存在：{args.input}")
+
+    try:
+        source, detected_encoding = read_source(args.input, args.input_encoding)
+        if args.repair_mojibake:
+            source, num_repaired = repair_utf8_read_as_gbk(source)
+            print(f"可逆乱码修复行数：{num_repaired}")
+        cleaned = clean_markdown(source)
+        # 禁止静默吞掉不能编码的字符。任何编码问题都直接报错。
+        args.output.write_bytes(cleaned.encode(args.output_encoding))
+    except (UnicodeError, LookupError, ValueError) as exc:
+        parser.exit(1, f"编码处理失败：{exc}\n")
+
+    print(f"清理完成：{args.output}")
+    print(f"   输入编码：{detected_encoding}；输出编码：{args.output_encoding}")
+
+
+if __name__ == "__main__":
+    main()
