@@ -32,6 +32,9 @@ SPACE_ENTITY = re.compile(r"&#(?:x20|32);", re.I)
 INLINE_LITERAL = re.compile(
     r"(?<![\\`])(?P<ticks>`+)(?!`).*?(?<!`)(?P=ticks)(?!`)"
     r"|(?P<export_code>(?<![\\`])\\`[^`]+?(?<!\\)\\`(?!`))"
+    r"|(?P<arrow_range>(?<![A-Za-z0-9_.$-])(?P<arrow_start>-?[0-9]+(?:\.[0-9]+)?)"
+    r"\$(?P<arrow>\\(?:to|(?:long)?(?:right|left|leftright)arrow))\$"
+    r"(?P<arrow_end>-?[0-9]+(?:\.[0-9]+)?)(?![A-Za-z0-9_$]|\.[0-9]))"
     r"|(?P<math>(?<![\\$])(?P<dollars>\${1,2})(?!\$)(?:\\.|[^$\\])+?(?<!\$)(?P=dollars)(?!\$))"
     r"|\[\[[^\]\n]*\]\]|\]\((?:\\.|[^()\\]|\([^()]*\))*\)"
     r"|%%.*?%%|<!--.*?-->|<[^<>\n]*>"
@@ -48,7 +51,7 @@ def is_punctuation(char: str) -> bool:
 
 
 def normalize_obsidian_inline(body: str, exported: bool) -> str:
-    """修复粗体边界，跳过行内代码、公式及链接目标中的字面星号。"""
+    """修复粗体及数字箭头公式，保留行内代码和链接目标。"""
     literals = list(INLINE_LITERAL.finditer(body))
     masked = list(body)
     edits: list[tuple[int, int, str]] = []
@@ -57,6 +60,9 @@ def normalize_obsidian_inline(body: str, exported: bool) -> str:
         masked[start:end] = "x" * (end - start)
         if exported and literal.lastgroup == "export_code":
             edits.append((start, end, "`" + literal[0][2:-2] + "`"))
+        if literal.lastgroup == "arrow_range":
+            formula = f'${literal["arrow_start"]}{literal["arrow"]} {literal["arrow_end"]}$'
+            edits.append((start, end, formula))
         if exported and literal.lastgroup == "math":
             # 导出内容把 LaTeX 的百分号转义重复了一层。
             formula = re.sub(r"(?<!\\)\\\\(?=%)", lambda _: "\\", literal[0])
@@ -274,7 +280,7 @@ def normalize_lines(text: str) -> tuple[list[str], list[bool]]:
 
         indented = body.startswith(("    ", "\t"))
         if exported or not indented or list_depth == depth:
-            if "**" in body or exported:
+            if "**" in body or "$" in body or exported:
                 body = normalize_obsidian_inline(body, exported)
         if list_item and (exported or not indented or list_depth == depth):
             list_depth = depth
