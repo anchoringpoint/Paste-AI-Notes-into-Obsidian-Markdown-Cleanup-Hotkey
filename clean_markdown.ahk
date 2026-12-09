@@ -36,8 +36,8 @@ CleanSelectionOrClipboard(window) {
         return
 
     sequence := DllCall("GetClipboardSequenceNumber", "UInt")
-    if !RunMarkdownCleaner(source, cleaned) {
-        MsgBox, 16, Markdown 清理, 清理失败，请检查 Python 和 clean_md.py。
+    if !RunMarkdownCleaner(source, cleaned, errorMessage) {
+        MsgBox, 16, Markdown 清理, %errorMessage%
         return
     }
     ; Python 为文档补末尾换行，替换行内选区时保留原选区的结尾。
@@ -55,8 +55,9 @@ ReadClipboardText() {
     return DllCall("IsClipboardFormatAvailable", "UInt", 13) ? Clipboard : ""
 }
 
-RunMarkdownCleaner(text, ByRef cleaned) {
+RunMarkdownCleaner(text, ByRef cleaned, ByRef errorMessage := "") {
     VarSetCapacity(tempName, 520, 0)
+    errorMessage := "无法创建清理所需的临时文件。"
     if !DllCall("GetTempFileNameW", "WStr", A_Temp, "WStr", "mdc", "UInt", 0, "Ptr", &tempName)
         return false
     input := StrGet(&tempName, "UTF-16")
@@ -68,17 +69,41 @@ RunMarkdownCleaner(text, ByRef cleaned) {
         file.Write(text)
         file.Close()
 
-        python := A_Args.Length() ? A_Args[1] : "python.exe"
+        python := ResolvePython()
         command := QuoteArg(python) " " QuoteArg(A_ScriptDir "\clean_md.py") " " QuoteArg(input) " " QuoteArg(output)
         RunWait, %command%, %A_ScriptDir%, Hide UseErrorLevel
-        if (ErrorLevel != 0 || !FileExist(output))
+        exitCode := ErrorLevel
+        if (exitCode != 0) {
+            errorMessage := "无法运行 Markdown 清理。`nPython: " python "`n退出状态: " exitCode
             return false
+        }
+        errorMessage := "无法读取清理结果。"
         FileRead, cleaned, *P65001 %output%
         return !ErrorLevel
     } finally {
         FileDelete, %input%
         FileDelete, %output%
     }
+}
+
+ResolvePython() {
+    if A_Args.Length()
+        return A_Args[1]
+
+    EnvGet, searchPath, PATH
+    EnvGet, localAppData, LOCALAPPDATA
+    windowsApps := localAppData "\Microsoft\WindowsApps\"
+    ; PATH 中的 Microsoft Store 应用别名可能排在可用的 Python 前面。
+    for _, entry in StrSplit(searchPath, ";") {
+        directory := Trim(entry, " `t" Chr(34))
+        if (directory = "")
+            continue
+        candidate := RTrim(directory, "\/") "\python.exe"
+        attributes := FileExist(candidate)
+        if (InStr(candidate, windowsApps) != 1 && attributes && !InStr(attributes, "D"))
+            return candidate
+    }
+    return "python.exe"
 }
 
 QuoteArg(path) {
