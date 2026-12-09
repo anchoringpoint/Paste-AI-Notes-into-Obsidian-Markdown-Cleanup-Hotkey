@@ -6,7 +6,7 @@
 
 ## 安装与使用
 
-1. [下载 ZIP](https://github.com/anchoringpoint/Paste-AI-Notes-into-Obsidian-Markdown-Cleanup-Hotkey/archive/refs/heads/main.zip) 并解压。
+1. [下载 Windows 安装 ZIP](https://github.com/anchoringpoint/Paste-AI-Notes-into-Obsidian-Markdown-Cleanup-Hotkey/releases/latest/download/Paste-AI-Notes-into-Obsidian-Windows.zip) 并解压。
 2. 双击 `install.cmd`。首次运行需要联网，脚本会下载并校验官方便携版 Python 和 AutoHotkey，安装到 `%LOCALAPPDATA%\PasteAINotes`。安装后立即启动，下次登录 Windows 时也会自动运行。整个过程使用当前账户，无需管理员权限。
 3. 复制 AI 答案。在当前窗口没有选中文字时按 **Ctrl+Alt+M**，然后到 Obsidian 按 **Ctrl+V**。
 

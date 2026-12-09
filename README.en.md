@@ -6,7 +6,7 @@ Copy an AI answer, press **Ctrl+Alt+M**, and paste clean Markdown into Obsidian.
 
 ## Quick start
 
-1. [Download the ZIP](https://github.com/anchoringpoint/Paste-AI-Notes-into-Obsidian-Markdown-Cleanup-Hotkey/archive/refs/heads/main.zip) and extract it.
+1. [Download the Windows installer ZIP](https://github.com/anchoringpoint/Paste-AI-Notes-into-Obsidian-Markdown-Cleanup-Hotkey/releases/latest/download/Paste-AI-Notes-into-Obsidian-Windows.zip) and extract it.
 2. Double-click `install.cmd`. It fetches the official portable Python and AutoHotkey runtimes, verifies their checksums, installs under `%LOCALAPPDATA%\PasteAINotes`, and starts the hotkey now and whenever you sign in to Windows. The first run needs an internet connection and uses your Windows account without administrator rights.
 3. Copy the answer from your AI chat. With no text selected in the active window, press **Ctrl+Alt+M** and then **Ctrl+V** in Obsidian.
 

@@ -1,0 +1,67 @@
+name: Publish commit releases
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Publish one release per new commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$BEFORE" =~ ^0+$ ]]; then
+            commits="$GITHUB_SHA"
+          else
+            if ! git cat-file -e "$BEFORE^{commit}"; then
+              git fetch --no-tags origin "$BEFORE"
+            fi
+            commits=$(git rev-list --reverse --topo-order "$BEFORE..$GITHUB_SHA")
+          fi
+
+          package_dir=$(mktemp -d)
+          trap 'rm -rf -- "$package_dir"' EXIT
+          asset="$package_dir/Paste-AI-Notes-into-Obsidian-Windows.zip"
+
+          for sha in $commits; do
+            tag="build-$sha"
+            draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
+              --json isDraft --jq .isDraft 2>/dev/null) || draft=missing
+            if [[ "$draft" == false ]]; then
+              continue
+            fi
+
+            git archive --format=zip --output="$asset" "$sha" -- \
+              install.cmd install.ps1 clean_markdown.ahk clean_md.py README.md README.en.md
+
+            # Push the exact tag so releases for earlier commits in a batch
+            # do not depend on GitHub creating a tag at a non-tip commit.
+            git push origin "$sha:refs/tags/$tag"
+
+            latest=false
+            main_ref=$(git ls-remote --exit-code origin refs/heads/main)
+            if [[ "${main_ref%%$'\t'*}" == "$sha" ]]; then
+              latest=true
+            fi
+
+            if [[ "$draft" == true ]]; then
+              gh release upload "$tag" "$asset" --repo "$GITHUB_REPOSITORY" --clobber
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --latest="$latest"
+            else
+              git show -s --format=%B "$sha" > "$package_dir/notes.md"
+              gh release create "$tag" "$asset" \
+                --repo "$GITHUB_REPOSITORY" --verify-tag --latest="$latest" \
+                --title "Build ${sha:0:12}" --notes-file "$package_dir/notes.md"
+            fi
+          done
