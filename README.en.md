@@ -32,7 +32,7 @@ After
 
 Each phrase renders as its own bold span. The surrounding text retains its normal weight.
 
-The cleaner also restores escaped Markdown in copied lists, preserves code fences and YAML front matter, and puts a blank line around tables. Outside protected blocks and tables, it removes blank lines, so notes with intentional paragraph spacing may become more compact.
+The cleaner also restores escaped Markdown in copied lists, preserves code fences and YAML front matter, and puts a blank line around tables. When cleaning the clipboard without a selection, it preserves existing list indentation and blank lines. Selection replacement and the command line compact blank lines by default. Use `--preserve-layout` to retain spacing when cleaning a file.
 
 ## Clean a file
 

@@ -8,7 +8,7 @@
 
 1. [下载 Windows 安装 ZIP](https://github.com/anchoringpoint/Paste-AI-Notes-into-Obsidian-Markdown-Cleanup-Hotkey/releases/latest/download/Paste-AI-Notes-into-Obsidian-Windows.zip) 并解压。
 2. 双击 `install.cmd`。首次运行需要联网，脚本会下载并校验官方便携版 Python 和 AutoHotkey，安装到 `%LOCALAPPDATA%\PasteAINotes`。安装后立即启动，下次登录 Windows 时也会自动运行。整个过程使用当前账户，无需管理员权限。
-3. 复制 AI 答案。在当前窗口没有选中文字时按 **Ctrl+Alt+M**，然后到 Obsidian 按 **Ctrl+V**。
+3. 复制 AI 答案。在当前窗口没有选中文字时按 **Ctrl+Alt+M**，然后到 Obsidian 按 **Ctrl+V**。这种方式会保留剪贴板文本已有的列表缩进和空行。
 
 内容已经粘贴到笔记里时，可以选中那段文字，再按 **Ctrl+Alt+M** 原位替换。Obsidian 等编辑器有时会在空选区时复制整行，热键会通过 Windows 辅助功能确认选区。如果系统无法确认选区，热键会清理当前剪贴板并把结果留在剪贴板中。
 
@@ -32,7 +32,7 @@
 由**高 8 位（粗区间）** 和**低 8 位（细分值）** 组成。
 ```
 
-两处说明会分别显示为粗体，连接词和后文保持普通字重。脚本也会还原复制时被转义的列表格式，保留围栏代码和 YAML，在表格前后补空行。保护区块和表格之外的空行会被移除，原本刻意留白的段落也会变紧凑。
+两处说明会分别显示为粗体，连接词和后文保持普通字重。脚本也会还原复制时被转义的列表格式，保留围栏代码和 YAML，在表格前后补空行。原位替换和命令行默认会压缩空行。命令行可加 `--preserve-layout` 保留原有空行和分割线。
 
 ## 清理 Markdown 文件
 

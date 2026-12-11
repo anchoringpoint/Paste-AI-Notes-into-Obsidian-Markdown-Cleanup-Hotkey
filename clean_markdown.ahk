@@ -36,7 +36,7 @@ CleanSelectionOrClipboard(window) {
         return
 
     sequence := DllCall("GetClipboardSequenceNumber", "UInt")
-    if !RunMarkdownCleaner(source, cleaned, errorMessage) {
+    if !RunMarkdownCleaner(source, cleaned, errorMessage, !replaceSelection) {
         MsgBox, 16, Markdown 清理, %errorMessage%
         return
     }
@@ -55,7 +55,7 @@ ReadClipboardText() {
     return DllCall("IsClipboardFormatAvailable", "UInt", 13) ? Clipboard : ""
 }
 
-RunMarkdownCleaner(text, ByRef cleaned, ByRef errorMessage := "") {
+RunMarkdownCleaner(text, ByRef cleaned, ByRef errorMessage := "", preserveLayout := false) {
     VarSetCapacity(tempName, 520, 0)
     errorMessage := "无法创建清理所需的临时文件。"
     if !DllCall("GetTempFileNameW", "WStr", A_Temp, "WStr", "mdc", "UInt", 0, "Ptr", &tempName)
@@ -71,6 +71,8 @@ RunMarkdownCleaner(text, ByRef cleaned, ByRef errorMessage := "") {
 
         python := ResolvePython()
         command := QuoteArg(python) " " QuoteArg(A_ScriptDir "\clean_md.py") " " QuoteArg(input) " " QuoteArg(output)
+        if preserveLayout
+            command .= " --preserve-layout"
         RunWait, %command%, %A_ScriptDir%, Hide UseErrorLevel
         exitCode := ErrorLevel
         if (exitCode != 0) {

@@ -221,8 +221,8 @@ def protected_lines(lines: list[str]) -> list[bool]:
 OLD_BOUNDARY = "<!-- -->"  # 兼容清除旧版本自动插入的分隔注释
 
 
-def normalize_lines(text: str) -> tuple[list[str], list[bool]]:
-    """移除已有空行和旧版本生成的分隔注释；表格空行稍后统一补回。"""
+def normalize_lines(text: str, *, preserve_layout: bool = False) -> tuple[list[str], list[bool]]:
+    """清理分隔符和行内格式，按需保留原有空行。"""
     original = text.splitlines()
     protected = protected_lines(original)
     lines: list[str] = []
@@ -238,13 +238,17 @@ def normalize_lines(text: str) -> tuple[list[str], list[bool]]:
 
         # 只删除真正的空行；|  |、|  |  | 这样的空白单元格必须原样保留。
         # 即使它出现在表格第一行（空表头），也不能把它当作空行。
+        if preserve_layout and is_blank(line):
+            lines.append(line)
+            flags.append(False)
+            continue
         if not is_empty_cell_row(line) and (
             is_blank(line) or SPACER_ENTITY.fullmatch(body) or line.strip() == OLD_BOUNDARY
         ):
             continue
 
         # 上一版会删除独立 --- 分割线，沿用这个行为，但不删 YAML/Setext 标题。
-        if depth == 0 and THEMATIC_DASH.fullmatch(line):
+        if not preserve_layout and depth == 0 and THEMATIC_DASH.fullmatch(line):
             previous = original[i - 1] if i else ""
             _, previous_body = quote_parts(previous)
             is_setext_heading = (
@@ -335,17 +339,17 @@ def find_tables(lines: list[str], protected: list[bool]) -> tuple[set[int], set[
     return starts, indices, ends
 
 
-def clean_markdown(text: str) -> str:
-    """把引用内的表格独立提取，并且只在表格前后添加一个空行。"""
+def clean_markdown(text: str, *, preserve_layout: bool = False) -> str:
+    """清理 Markdown，并确保表格与前后内容分隔。"""
     if not text.strip():
         return ""
 
-    lines, protected = normalize_lines(text)
+    lines, protected = normalize_lines(text, preserve_layout=preserve_layout)
     starts, table_lines, ends = find_tables(lines, protected)
     out: list[str] = []
 
     for i, line in enumerate(lines):
-        if i in starts and out and out[-1] != "":
+        if i in starts and out and out[-1].strip():
             # 表格前强制结束此前的引用块、列表或正文。
             out.append("")
 
@@ -355,7 +359,7 @@ def clean_markdown(text: str) -> str:
             line = body
 
         out.append(line)
-        if i in ends and i + 1 < len(lines):
+        if i in ends and i + 1 < len(lines) and lines[i + 1].strip():
             # 表格后补空行，确保后面的引用、列表、正文不会粘进表格。
             out.append("")
 
@@ -444,6 +448,11 @@ def main() -> None:
         action="store_true",
         help="仅在输入内容已经乱码时，尝试修复 UTF-8 被误按 GBK 读取导致的乱码",
     )
+    parser.add_argument(
+        "--preserve-layout",
+        action="store_true",
+        help="保留原有空行和分割线，适合清理剪贴板里的文稿",
+    )
     args = parser.parse_args()
 
     if not args.input.is_file():
@@ -454,7 +463,7 @@ def main() -> None:
         if args.repair_mojibake:
             source, num_repaired = repair_utf8_read_as_gbk(source)
             print(f"可逆乱码修复行数：{num_repaired}")
-        cleaned = clean_markdown(source)
+        cleaned = clean_markdown(source, preserve_layout=args.preserve_layout)
         # 禁止静默吞掉不能编码的字符。任何编码问题都直接报错。
         args.output.write_bytes(cleaned.encode(args.output_encoding))
     except (UnicodeError, LookupError, ValueError) as exc:
