@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import html
 import re
 import string
 import unicodedata
@@ -41,7 +42,39 @@ INLINE_LITERAL = re.compile(
 )
 BOLD_MARKER = re.compile(r"(?<![\\*])\*\*(?!\*)")
 EXPORTED_BOLD_MARKER = re.compile(r"(?<![\\*])(?:\\\*){2}(?!\*|\\\*)")
+EXPORTED_LABEL = re.compile(
+    r"(?P<indent>[ \t]*)\*\*"
+    r"(?:(?:&#x20;|&#32;)\*\*|(?P<prefix>[^*\\：:]+?)\\\*\\\*\*\*(?=&#))"
+    r"(?P<label>[^*\\`：:]+?)(?:\*\*|\\\*\\\*)"
+    r"(?P<suffix>（[^*：]*）)?(?P<colon>[:：])(?P<description>.*)",
+    re.IGNORECASE,
+)
+LETTER_ENTITY = re.compile(r"&#(?:x[0-9a-f]{1,6}|[0-9]{1,7});", re.IGNORECASE)
 CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\U00020000-\U000323af]")
+
+
+def decode_letter_entity(match: re.Match[str]) -> str:
+    char = html.unescape(match[0])
+    return char if char.isalpha() else match[0]
+
+
+def repair_exported_label(body: str) -> str:
+    match = EXPORTED_LABEL.fullmatch(body)
+    if not match:
+        return body
+
+    label = LETTER_ENTITY.sub(decode_letter_entity, match["label"]).strip()
+    if match["prefix"]:
+        label = f'{match["prefix"].rstrip()} {label}'
+    label += match["suffix"] or ""
+    description = match["description"]
+    trailing = re.search(r"\*\*(?=\\?$)", description)
+    if trailing:
+        # 导出时多出的末尾粗体标记没有对应的起始标记。
+        prose = INLINE_LITERAL.sub("", description)
+        if len(BOLD_MARKER.findall(prose)) % 2:
+            description = description[:trailing.start()] + description[trailing.end():]
+    return f'{match["indent"]}**{label}**{match["colon"]}{description}'
 
 
 def is_punctuation(char: str) -> bool:
@@ -284,6 +317,7 @@ def normalize_lines(text: str, *, preserve_layout: bool = False) -> tuple[list[s
 
         indented = body.startswith(("    ", "\t"))
         if exported or not indented or list_depth == depth:
+            body = repair_exported_label(body)
             if "**" in body or "$" in body or exported:
                 body = normalize_obsidian_inline(body, exported)
         if list_item and (exported or not indented or list_depth == depth):
