@@ -49,6 +49,11 @@ EXPORTED_LABEL = re.compile(
     r"(?P<suffix>（[^*：]*）)?(?P<colon>[:：])(?P<description>.*)",
     re.IGNORECASE,
 )
+ESCAPED_LABEL_PART = re.compile(r"\\\*\\\*([^*\\]+?)\\\*\\\*")
+ESCAPED_LABEL = re.compile(
+    rf"(?P<indent>[ \t]*)(?P<label>(?:{ESCAPED_LABEL_PART.pattern})+)"
+    r"(?P<suffix>（[^*：]*）)?(?P<colon>[:：])(?P<description>.*)"
+)
 LETTER_ENTITY = re.compile(r"&#(?:x[0-9a-f]{1,6}|[0-9]{1,7});", re.IGNORECASE)
 CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\U00020000-\U000323af]")
 
@@ -59,6 +64,14 @@ def decode_letter_entity(match: re.Match[str]) -> str:
 
 
 def repair_exported_label(body: str) -> str:
+    escaped = ESCAPED_LABEL.fullmatch(body)
+    if escaped:
+        parts = ESCAPED_LABEL_PART.findall(escaped["label"])
+        label = " ".join(part.strip() for part in parts if part.strip())
+        if label:
+            label = LETTER_ENTITY.sub(decode_letter_entity, label) + (escaped["suffix"] or "")
+            return f'{escaped["indent"]}**{label}**{escaped["colon"]}{escaped["description"]}'
+
     match = EXPORTED_LABEL.fullmatch(body)
     if not match:
         return body
