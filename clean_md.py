@@ -618,6 +618,151 @@ def restore_clipboard_lists(text: str, clipboard_html: bytes) -> str:
     return "\n".join(lines) + ("\n" if text.endswith(("\n", "\r")) else "")
 
 
+
+FLAT_BULLET = re.compile(r"[-*+][ \t]+(?P<body>.+)")
+FLAT_NUMBER = re.compile(r"(?P<number>[0-9]{1,9})[.)][ \t]+(?P<body>.+)")
+BOLD_LABEL = re.compile(r"\*\*(?P<label>.+?)\*\*[：:]?")
+SERIES_LABEL = re.compile(r"(?P<name>.+?)\s*(?P<index>[A-Z]|[0-9]+)(?:[（(：:].*)?")
+BULLET_LABEL = re.compile(r"\*\*(?P<label>.+?)\*\*[：:][ \t]*(?P<description>.+)")
+COUNTED_LABEL = re.compile(r"([2-9]|[1-9][0-9])\s*(?:组|类|套|种|项|个|条|步)")
+
+
+def restore_flat_series(lines: list[str]) -> None:
+    groups: list[tuple[int, str, int]] = []
+    for i, line in enumerate(lines):
+        bullet = FLAT_BULLET.fullmatch(line)
+        label = BOLD_LABEL.fullmatch(bullet["body"]) if bullet else None
+        series = SERIES_LABEL.fullmatch(label["label"]) if label else None
+        if not series:
+            continue
+        index = series["index"]
+        groups.append((i, series["name"].strip(), int(index) if index.isdigit() else ord(index)))
+
+    for first, second, third in zip(groups, groups[1:], groups[2:]):
+        if (
+            first[1] == second[1] == third[1]
+            and first[2] + 1 == second[2] == third[2] - 1
+            and first[0] + 1 < second[0] and second[0] + 1 < third[0]
+        ):
+            for start in (first[0], second[0], third[0]):
+                for i in range(start + 1, len(lines)):
+                    bullet = FLAT_BULLET.fullmatch(lines[i])
+                    if not bullet or BOLD_LABEL.fullmatch(bullet["body"]):
+                        break
+                    lines[i] = "    " + lines[i]
+
+
+def question_title(line: str) -> re.Match[str] | None:
+    match = FLAT_NUMBER.fullmatch(line)
+    if match and BOLD_LABEL.fullmatch(match["body"]):
+        return match
+    return None
+
+
+def described_bullet(line: str) -> re.Match[str] | None:
+    bullet = FLAT_BULLET.fullmatch(line)
+    return BULLET_LABEL.fullmatch(bullet["body"]) if bullet else None
+
+
+def flat_sublist_end(lines: list[str], start: int, end: int, label: str) -> int:
+    if not label.endswith((":", "：")):
+        return start
+    label_text = label.strip("*:： ")
+    count = COUNTED_LABEL.match(label_text)
+    if count:
+        stop = start + int(count[1])
+        if stop <= end and all(FLAT_BULLET.fullmatch(line) for line in lines[start:stop]):
+            return stop
+    if "A/B" in label_text or "对照" in label_text:
+        matches = [described_bullet(line) for line in lines[start:start + 2]] if start + 2 <= end else []
+        if len(matches) == 2 and all(matches):
+            first, second = (match["label"] for match in matches)
+            if len(first) > 2 and first != second and first[-2:] == second[-2:]:
+                return start + 2
+    stop = start
+    while stop < end:
+        bullet = FLAT_BULLET.fullmatch(lines[stop])
+        if not bullet or bullet["body"].startswith("**"):
+            break
+        stop += 1
+    if stop >= start + 2 and stop < end and described_bullet(lines[stop]):
+        return stop
+    return start
+
+
+def restore_flat_questions(lines: list[str]) -> None:
+    questions = [(i, int(title["number"])) for i, line in enumerate(lines) if (title := question_title(line))]
+    if len(questions) < 2 or not all(number == index for index, (_, number) in enumerate(questions, 1)):
+        return
+    if not all(
+        re.search(r"[?？][”’」』]?\*\*$", lines[i]) for i, _ in questions[:2]
+    ):
+        return
+
+    boundaries = [i for i, _ in questions] + [len(lines)]
+    for start, end in zip(boundaries, boundaries[1:]):
+        children: dict[int, int] = {}
+        current = start + 1
+        while current < end:
+            line = lines[current]
+            bullet = FLAT_BULLET.fullmatch(line)
+            if bullet:
+                children[current] = 4
+                series = current + 1
+                while series < end:
+                    step = FLAT_NUMBER.fullmatch(lines[series])
+                    if not step or int(step["number"]) != series - current:
+                        break
+                    series += 1
+                if series > current + 1:
+                    if series == current + 2 or not bullet["body"].endswith((":", "：")):
+                        break
+                    children.update((i, 8) for i in range(current + 1, series))
+                    current = series
+                    continue
+                stop = flat_sublist_end(lines, current + 1, end, bullet["body"])
+                if stop > current + 1:
+                    children.update((i, 8) for i in range(current + 1, stop))
+                    current = stop
+                    continue
+            elif FLAT_NUMBER.fullmatch(line):
+                break
+            elif not children and current == start + 1:
+                children[current] = len(FLAT_NUMBER.fullmatch(lines[start])[0].split(maxsplit=1)[0]) + 1
+            else:
+                break
+            current += 1
+        if current == end:
+            for i, indent in children.items():
+                lines[i] = " " * indent + lines[i]
+
+
+def restore_plain_lists(text: str) -> str:
+    lines = text.splitlines(keepends=True)
+    bodies = [line.rstrip("\r\n") for line in lines]
+    protected = protected_lines(bodies)
+    _, table_rows, _ = find_tables(bodies, protected)
+    start = 0
+    for end, line in enumerate([*bodies, ""]):
+        if line.strip() and not line.startswith(("#", ">")) and end not in table_rows and not protected[end]:
+            continue
+        block = bodies[start:end]
+        if block and not any(s.startswith((" ", "\t")) for s in block):
+            bullet_start = len(block)
+            while bullet_start and FLAT_BULLET.fullmatch(block[bullet_start - 1]):
+                bullet_start -= 1
+            suffix = block[bullet_start:]
+            restore_flat_series(suffix)
+            if suffix != block[bullet_start:]:
+                block[bullet_start:] = suffix
+            else:
+                restore_flat_questions(block)
+            for i, new in enumerate(block, start):
+                lines[i] = new + lines[i][len(bodies[i]):]
+        start = end + 1
+    return "".join(lines)
+
+
 def clean_markdown(text: str, *, preserve_layout: bool = False) -> str:
     """清理 Markdown，并确保表格与前后内容分隔。"""
     if not text.strip():
@@ -743,7 +888,8 @@ def main() -> None:
         if args.repair_mojibake:
             source, num_repaired = repair_utf8_read_as_gbk(source)
             print(f"可逆乱码修复行数：{num_repaired}")
-        restored = restore_clipboard_lists(source, args.clipboard_html.read_bytes()) if args.clipboard_html else source
+        restored = (restore_clipboard_lists(source, args.clipboard_html.read_bytes())
+                    if args.clipboard_html else restore_plain_lists(source))
         cleaned = clean_markdown(restored, preserve_layout=args.preserve_layout or restored != source)
         # 禁止静默吞掉不能编码的字符。任何编码问题都直接报错。
         args.output.write_bytes(cleaned.encode(args.output_encoding))

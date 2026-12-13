@@ -32,16 +32,19 @@ def clipboard_html(fragment: str) -> bytes:
     return header.format(start_html, end_fragment + len(suffix), start_fragment, end_fragment).encode() + prefix + html + suffix + b"\0"
 
 
-def clean_clipboard(text: str, fragment: str) -> str:
+def clean_clipboard(text: str, fragment: str | None) -> str:
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         source = root / "plain.md"
         result = root / "result.md"
-        rich = root / "clipboard.html"
         source.write_text(text, encoding="utf-8")
-        rich.write_bytes(clipboard_html(fragment))
+        command = [sys.executable, str(CLEANER), str(source), str(result), "--preserve-layout"]
+        if fragment is not None:
+            rich = root / "clipboard.html"
+            rich.write_bytes(clipboard_html(fragment))
+            command.extend(["--clipboard-html", str(rich)])
         subprocess.run(
-            [sys.executable, str(CLEANER), str(source), str(result), "--clipboard-html", str(rich), "--preserve-layout"],
+            command,
             check=True,
             capture_output=True,
         )
@@ -66,3 +69,42 @@ class ClipboardListsTest(unittest.TestCase):
         fragment = "<ol><li>第一组<ul><li>下级说明</li></ul></li></ol><ol start='4'><li>第二组</li></ol>"
         result = clean_clipboard("1. 第一组\n* 下级说明\n4. 第二组\n", fragment)
         self.assertEqual(result, "1. 第一组\n    - 下级说明\n\n<!-- list break -->\n\n4. 第二组\n")
+
+    def test_repairs_plain_text_groups_between_explicit_series_labels(self):
+        source = (
+            "### 计算流程\n正文介绍。\n"
+            "* **模块 A（准备）**\n* **输入**：整理数据。\n* 检查字段。\n"
+            "* **模块 B（计算）**\n* 计算结果。\n"
+            "* **模块 C（验证）**\n* 检查结果。\n"
+            "* **模块 D（保存）**\n* 输出结果。\n"
+            "### 下一节\n* **小结**：正文。\n"
+        )
+        result = clean_clipboard(source, None)
+        for child in ("* **输入**", "* 检查字段", "* 计算结果", "* 检查结果", "* 输出结果"):
+            self.assertIn("\n    " + child, result)
+        for parent in ("A", "B", "C", "D"):
+            self.assertIn(f"\n* **模块 {parent}", result)
+        self.assertEqual(clean_clipboard(result, None), result)
+
+    def test_repairs_plain_question_children_and_nested_numbering(self):
+        source = (
+            "1. **为什么需要校验？**\n这是一段解释。\n"
+            "2. **怎么比较？**\n* **数据**：测试数据。\n* **步骤**：如下：\n"
+            "1. 检查先决条件\n2. 测量\n3. 核对\n"
+            "* **怎么做（A/B 对照）**：\n* **基线模型**：只测精度。\n* **完整模型**：加上时延。\n"
+            "* **结论**：保留 $p < 0.05$。\n"
+        )
+        result = clean_clipboard(source, None)
+        for nested in ("1. 检查先决条件", "2. 测量", "3. 核对", "* **基线模型**", "* **完整模型**"):
+            self.assertIn("\n        " + nested, result)
+        self.assertIn("\n   这是一段解释。", result)
+        self.assertIn("\n    * **结论**：保留 $p < 0.05$。\n", result)
+        self.assertEqual(clean_clipboard(result, None), result)
+
+    def test_keeps_unrelated_flat_and_already_nested_lists(self):
+        source = (
+            "* **标题**：详情。\n* **说明**：详情。\n\n"
+            "1. 独立项目\n2. 独立项目\n\n* 无序清单\n* 无序清单项目\n\n"
+            "* **模块 A**\n    * 已有子项\n* **模块 B**\n    * 已有子项\n* **模块 C**\n    * 已有子项\n"
+        )
+        self.assertEqual(clean_clipboard(source, None), source)
