@@ -19,6 +19,8 @@ import html
 import re
 import string
 import unicodedata
+from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 
 DEFAULT_INPUT = Path("C:/Users/Public/md_input.txt")
@@ -396,6 +398,226 @@ def find_tables(lines: list[str], protected: list[bool]) -> tuple[set[int], set[
     return starts, indices, ends
 
 
+
+CLIPBOARD_LIST_LINE = re.compile(
+    r"(?P<indent>[ \t\u00a0]*)(?:(?P<marker>[-*+•○▪]|\d{1,9}[.)])[ \t\u00a0]+)?(?P<body>.*)"
+)
+CLIPBOARD_MATH = re.compile(r"(?<!\\)\${1,2}[^$\n]+\${1,2}")
+
+
+@dataclass
+class ListFrame:
+    tag: str
+    next_number: int
+    first: bool
+
+
+@dataclass
+class ItemFrame:
+    indent: int
+    marker: str
+    starts_list: bool
+    parts: list[str]
+    emitted: bool
+
+
+@dataclass
+class ListLine:
+    key: str
+    depth: int
+    indent: int
+    marker: str
+    starts_list: bool
+
+
+def list_text_key(text: str) -> str:
+    return "".join(char for char in unicodedata.normalize("NFKC", text) if char.isalnum())
+
+
+class ClipboardListParser(HTMLParser):
+    def __init__(self, in_fragment: bool) -> None:
+        super().__init__()
+        self.in_fragment = in_fragment
+        self.lists: list[ListFrame] = []
+        self.items: list[ItemFrame] = []
+        self.lines: list[ListLine] = []
+        self.ignored: list[str] = []
+        self.unsupported = False
+
+    def flush(self) -> None:
+        if not self.items or not self.in_fragment:
+            return
+        item = self.items[-1]
+        key = list_text_key("".join(item.parts))
+        item.parts.clear()
+        if not key:
+            return
+        marker = "" if item.emitted else item.marker
+        indent = item.indent if marker else item.indent + len(item.marker) + 1
+        self.lines.append(ListLine(key, len(self.items) - 1, indent, marker, item.starts_list and bool(marker)))
+        item.emitted = True
+
+    def handle_comment(self, data: str) -> None:
+        if data == "StartFragment":
+            self.in_fragment = True
+        elif data == "EndFragment":
+            self.flush()
+            self.in_fragment = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self.ignored:
+            if tag == self.ignored[-1]:
+                self.ignored.append(tag)
+            return
+
+        attributes = dict(attrs)
+        classes = set((attributes.get("class") or "").split())
+        if tag in {"math", "mjx-container", "script", "style", "pre", "svg"} or "katex" in classes:
+            self.ignored.append(tag)
+        elif tag in {"ol", "ul"}:
+            self.flush()
+            number = attributes.get("start") or "1"
+            if tag == "ol" and ("reversed" in attributes or not re.fullmatch(r"[0-9]{1,9}", number)):
+                self.unsupported = True
+            self.lists.append(ListFrame(tag, int(number) if re.fullmatch(r"[0-9]{1,9}", number) else 1, True))
+        elif tag == "li" and self.lists:
+            parent = self.items[-1] if self.items else None
+            indent = parent.indent + max(4, len(parent.marker) + 1) if parent else 0
+            current = self.lists[-1]
+            explicit = attributes.get("value")
+            if current.tag == "ol" and explicit and explicit != str(current.next_number):
+                self.unsupported = True
+            marker = f"{current.next_number}." if current.tag == "ol" else "-"
+            self.items.append(ItemFrame(indent, marker, current.first, [], False))
+            current.next_number += 1
+            current.first = False
+        elif tag in {"p", "div", "br"}:
+            self.flush()
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.ignored:
+            if tag == self.ignored[-1]:
+                self.ignored.pop()
+            return
+        if tag == "li" and self.items:
+            self.flush()
+            self.items.pop()
+        elif self.lists and tag == self.lists[-1].tag:
+            self.lists.pop()
+        elif tag in {"p", "div"}:
+            self.flush()
+
+    def handle_data(self, data: str) -> None:
+        if self.in_fragment and self.items and not self.ignored:
+            self.items[-1].parts.append(data)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+
+def clipboard_list_lines(data: bytes) -> list[ListLine]:
+    data = data.split(b"\0", 1)[0]
+    header = data.split(b"<", 1)[0]
+    offsets = {
+        name: int(value)
+        for name, value in re.findall(rb"(?m)^(StartHTML|EndHTML|StartFragment|EndFragment):[ \t]*(-?[0-9]{1,10})", header)
+    }
+    start_html = offsets.get(b"StartHTML", 0)
+    end_html = offsets.get(b"EndHTML", len(data))
+    if not 0 <= start_html < end_html <= len(data):
+        start_html, end_html = 0, len(data)
+    start = offsets.get(b"StartFragment", -1)
+    end = offsets.get(b"EndFragment", -1)
+    source = data[start_html:end_html]
+    start_marker, end_marker = b"<!--StartFragment-->", b"<!--EndFragment-->"
+    if start_marker not in source or end_marker not in source:
+        if start_html <= start < end <= end_html:
+            source = data[start_html:start] + start_marker + data[start:end] + end_marker + data[end:end_html]
+    parser = ClipboardListParser(start_marker not in source)
+    parser.feed(source.decode("utf-8"))
+    parser.close()
+    return [] if parser.unsupported else parser.lines
+
+
+def restore_clipboard_lists(text: str, clipboard_html: bytes) -> str:
+    try:
+        outline = clipboard_list_lines(clipboard_html)
+    except (UnicodeError, ValueError):
+        return text
+    if not outline:
+        return text
+    first = outline[0]
+    if not first.marker or any(item.depth < first.depth for item in outline):
+        return text
+    if not any(item.depth > first.depth for item in outline):
+        return text
+    base_depth, base_indent = first.depth, first.indent
+    for item in outline:
+        item.depth -= base_depth
+        item.indent -= base_indent
+
+    lines = text.splitlines()
+    protected = protected_lines(lines)
+    _, table_rows, _ = find_tables(lines, protected)
+    keys = {item.key for item in outline}
+    candidates = []
+    for i, line in enumerate(lines):
+        if protected[i] or i in table_rows or line.lstrip().startswith((">", "#")):
+            continue
+        match = CLIPBOARD_LIST_LINE.fullmatch(line)
+        if not match:
+            continue
+        content = html.unescape(match["body"])
+        content = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", content)
+        key = list_text_key(CLIPBOARD_MATH.sub("", content))
+        if key in keys:
+            candidates.append((i, key, match))
+    if [key for _, key, _ in candidates] != [item.key for item in outline]:
+        return text
+
+    needs_repair = False
+    previous_line = -1
+    body_columns: dict[int, int] = {}
+    previous_markers: dict[int, str] = {}
+    gaps: dict[int, list[str]] = {}
+    for (i, _, match), item in zip(candidates, outline):
+        between = lines[previous_line + 1:i]
+        has_prose = any(line.strip() for line in between)
+        if (item.depth or not item.marker) and has_prose:
+            return text
+        previous_marker = previous_markers.get(item.depth, "")
+        if item.starts_list and not has_prose and item.marker.endswith(".") and previous_marker.endswith("."):
+            gaps[i] = ["", " " * item.indent + "<!-- list break -->", ""]
+        if item.starts_list and item.depth == 0 and previous_line >= 0 and has_prose and between[0].strip():
+            gaps[previous_line + 1] = [""]
+        previous_line = i
+        column = len(match["indent"].expandtabs(4))
+        actual_marker = match["marker"] or ""
+        if not item.marker:
+            needs_repair |= column < body_columns.get(item.depth, 0)
+            continue
+        needs_repair |= bool(item.depth and column < body_columns.get(item.depth - 1, 0))
+        if item.marker == "-":
+            needs_repair |= actual_marker not in ("-", "+", "*")
+        else:
+            needs_repair |= actual_marker.rstrip(".)") != item.marker[:-1]
+        body_columns[item.depth] = column + len(actual_marker) + 1
+        previous_markers = {depth: marker for depth, marker in previous_markers.items() if depth <= item.depth}
+        previous_markers[item.depth] = item.marker
+        if item.starts_list and item.marker not in ("-", "1.") and i and lines[i - 1].strip():
+            gaps.setdefault(i, [""])
+    if not needs_repair and not gaps:
+        return text
+
+    for (i, _, match), item in zip(candidates, outline):
+        marker = f"{item.marker} " if item.marker else ""
+        lines[i] = " " * item.indent + marker + match["body"]
+    for i, gap in sorted(gaps.items(), reverse=True):
+        lines[i:i] = gap
+    return "\n".join(lines) + ("\n" if text.endswith(("\n", "\r")) else "")
+
+
 def clean_markdown(text: str, *, preserve_layout: bool = False) -> str:
     """清理 Markdown，并确保表格与前后内容分隔。"""
     if not text.strip():
@@ -510,6 +732,7 @@ def main() -> None:
         action="store_true",
         help="保留原有空行和分割线，适合清理剪贴板里的文稿",
     )
+    parser.add_argument("--clipboard-html", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     if not args.input.is_file():
@@ -520,7 +743,8 @@ def main() -> None:
         if args.repair_mojibake:
             source, num_repaired = repair_utf8_read_as_gbk(source)
             print(f"可逆乱码修复行数：{num_repaired}")
-        cleaned = clean_markdown(source, preserve_layout=args.preserve_layout)
+        restored = restore_clipboard_lists(source, args.clipboard_html.read_bytes()) if args.clipboard_html else source
+        cleaned = clean_markdown(restored, preserve_layout=args.preserve_layout or restored != source)
         # 禁止静默吞掉不能编码的字符。任何编码问题都直接报错。
         args.output.write_bytes(cleaned.encode(args.output_encoding))
     except (UnicodeError, LookupError, ValueError) as exc:

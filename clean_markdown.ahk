@@ -17,6 +17,7 @@ return
 CleanSelectionOrClipboard(window) {
     WinGet, app, ProcessName, ahk_id %window%
     clipboardText := ReadClipboardText()
+    htmlSize := clipboardText != "" ? ReadClipboardHtml(clipboardHtml) : 0
     selection := ""
     ; 这些编辑器在没有选区时也可能用 Ctrl+C 复制当前行。
     if (!RegExMatch(app, "i)^(Obsidian|Code|Code - Insiders|Cursor|Windsurf|VSCodium)\.exe$")
@@ -25,8 +26,11 @@ CleanSelectionOrClipboard(window) {
         Clipboard := ""
         Send ^c
         ClipWait, 0.7
-        if !ErrorLevel
+        if !ErrorLevel {
             selection := ReadClipboardText()
+            if (selection != "")
+                htmlSize := ReadClipboardHtml(clipboardHtml)
+        }
         Clipboard := savedClipboard
     }
 
@@ -36,7 +40,7 @@ CleanSelectionOrClipboard(window) {
         return
 
     sequence := DllCall("GetClipboardSequenceNumber", "UInt")
-    if !RunMarkdownCleaner(source, cleaned, errorMessage, !replaceSelection) {
+    if !RunMarkdownCleaner(source, cleaned, errorMessage, !replaceSelection, clipboardHtml, htmlSize) {
         MsgBox, 16, Markdown 清理, %errorMessage%
         return
     }
@@ -55,13 +59,46 @@ ReadClipboardText() {
     return DllCall("IsClipboardFormatAvailable", "UInt", 13) ? Clipboard : ""
 }
 
-RunMarkdownCleaner(text, ByRef cleaned, ByRef errorMessage := "", preserveLayout := false) {
+ReadClipboardHtml(ByRef data) {
+    static htmlFormat := DllCall("RegisterClipboardFormatW", "WStr", "HTML Format", "UInt")
+    if (!htmlFormat || !DllCall("IsClipboardFormatAvailable", "UInt", htmlFormat))
+        return 0
+    Loop, 4 {
+        if (opened := DllCall("OpenClipboard", "Ptr", 0))
+            break
+        Sleep, 10
+    }
+    if !opened
+        return 0
+    handle := pointer := 0
+    try {
+        handle := DllCall("GetClipboardData", "UInt", htmlFormat, "Ptr")
+        if !handle
+            return 0
+        size := DllCall("GlobalSize", "Ptr", handle, "UPtr")
+        if (!size || size > 16 * 1024 * 1024)
+            return 0
+        pointer := DllCall("GlobalLock", "Ptr", handle, "Ptr")
+        if !pointer
+            return 0
+        VarSetCapacity(data, size, 0)
+        DllCall("RtlMoveMemory", "Ptr", &data, "Ptr", pointer, "UPtr", size)
+        return size
+    } finally {
+        if pointer
+            DllCall("GlobalUnlock", "Ptr", handle)
+        DllCall("CloseClipboard")
+    }
+}
+
+RunMarkdownCleaner(text, ByRef cleaned, ByRef errorMessage := "", preserveLayout := false, ByRef clipboardHtml := "", htmlSize := 0) {
     VarSetCapacity(tempName, 520, 0)
     errorMessage := "无法创建清理所需的临时文件。"
     if !DllCall("GetTempFileNameW", "WStr", A_Temp, "WStr", "mdc", "UInt", 0, "Ptr", &tempName)
         return false
     input := StrGet(&tempName, "UTF-16")
     output := input ".md"
+    htmlFile := input ".html"
     try {
         file := FileOpen(input, "w", "UTF-8")
         if !IsObject(file)
@@ -73,6 +110,15 @@ RunMarkdownCleaner(text, ByRef cleaned, ByRef errorMessage := "", preserveLayout
         command := QuoteArg(python) " " QuoteArg(A_ScriptDir "\clean_md.py") " " QuoteArg(input) " " QuoteArg(output)
         if preserveLayout
             command .= " --preserve-layout"
+        if htmlSize {
+            file := FileOpen(htmlFile, "w")
+            if IsObject(file) {
+                bytesWritten := file.RawWrite(&clipboardHtml, htmlSize)
+                file.Close()
+                if (bytesWritten = htmlSize)
+                    command .= " --clipboard-html " QuoteArg(htmlFile)
+            }
+        }
         RunWait, %command%, %A_ScriptDir%, Hide UseErrorLevel
         exitCode := ErrorLevel
         if (exitCode != 0) {
@@ -85,6 +131,8 @@ RunMarkdownCleaner(text, ByRef cleaned, ByRef errorMessage := "", preserveLayout
     } finally {
         FileDelete, %input%
         FileDelete, %output%
+        if htmlSize
+            FileDelete, %htmlFile%
     }
 }
 
