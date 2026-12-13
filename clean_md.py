@@ -625,6 +625,33 @@ BOLD_LABEL = re.compile(r"\*\*(?P<label>.+?)\*\*[：:]?")
 SERIES_LABEL = re.compile(r"(?P<name>.+?)\s*(?P<index>[A-Z]|[0-9]+)(?:[（(：:].*)?")
 BULLET_LABEL = re.compile(r"\*\*(?P<label>.+?)\*\*[：:][ \t]*(?P<description>.+)")
 COUNTED_LABEL = re.compile(r"([2-9]|[1-9][0-9])\s*(?:组|类|套|种|项|个|条|步)")
+EXPORTED_HEADING = re.compile(r"(?m)^[ \t]*\\#(?:\\?#){0,5}[ \t]+")
+EXPORTED_LIST_LINE = re.compile(r"(?m)^[ \t]*(?:\\[-*+]|[0-9]{1,9}\\[.)])[ \t]+")
+EXPORTED_LINE_END = re.compile(r"(?<!\\)\\[ \t]*$")
+MARKDOWN_ESCAPE = re.compile(r"\\([" + re.escape(string.punctuation) + r"])")
+
+
+def unwrap_serialized_markdown(text: str) -> str:
+    lines = text.splitlines()
+    if (len(EXPORTED_HEADING.findall(text)) < 2 or len(EXPORTED_LIST_LINE.findall(text)) < 3
+            or sum(bool(EXPORTED_LINE_END.search(line)) for line in lines) < 3):
+        return text
+
+    unwrapped = []
+    for line in lines:
+        body = EXPORTED_LINE_END.sub("", line)
+        parts = []
+        end = 0
+        for literal in INLINE_LITERAL.finditer(body):
+            if literal.lastgroup != "math":
+                continue
+            start = literal.start()
+            parts.append(MARKDOWN_ESCAPE.sub(r"\1", body[end:start]))
+            parts.append(re.sub(r"(?<!\\)\\\\(?=[%$#_{}&])", lambda _: "\\", literal[0]))
+            end = literal.end()
+        parts.append(MARKDOWN_ESCAPE.sub(r"\1", body[end:]))
+        unwrapped.append("".join(parts))
+    return "\n".join(unwrapped) + ("\n" if text.endswith(("\n", "\r")) else "")
 
 
 def restore_flat_series(lines: list[str]) -> None:
@@ -737,16 +764,19 @@ def restore_flat_questions(lines: list[str]) -> None:
                 lines[i] = " " * indent + lines[i]
 
 
-def restore_plain_lists(text: str) -> str:
+def restore_plain_lists(text: str, *, bridge_exported_gaps: bool = False) -> str:
     lines = text.splitlines(keepends=True)
     bodies = [line.rstrip("\r\n") for line in lines]
     protected = protected_lines(bodies)
     _, table_rows, _ = find_tables(bodies, protected)
     start = 0
     for end, line in enumerate([*bodies, ""]):
+        if bridge_exported_gaps and end < len(bodies) and not line.strip() and not protected[end]:
+            continue
         if line.strip() and not line.startswith(("#", ">")) and end not in table_rows and not protected[end]:
             continue
-        block = bodies[start:end]
+        indices = [i for i in range(start, end) if bodies[i].strip()]
+        block = [bodies[i] for i in indices]
         if block and not any(s.startswith((" ", "\t")) for s in block):
             bullet_start = len(block)
             while bullet_start and FLAT_BULLET.fullmatch(block[bullet_start - 1]):
@@ -757,7 +787,7 @@ def restore_plain_lists(text: str) -> str:
                 block[bullet_start:] = suffix
             else:
                 restore_flat_questions(block)
-            for i, new in enumerate(block, start):
+            for i, new in zip(indices, block):
                 lines[i] = new + lines[i][len(bodies[i]):]
         start = end + 1
     return "".join(lines)
@@ -888,8 +918,9 @@ def main() -> None:
         if args.repair_mojibake:
             source, num_repaired = repair_utf8_read_as_gbk(source)
             print(f"可逆乱码修复行数：{num_repaired}")
-        restored = (restore_clipboard_lists(source, args.clipboard_html.read_bytes())
-                    if args.clipboard_html else restore_plain_lists(source))
+        unwrapped = unwrap_serialized_markdown(source)
+        restored = (restore_clipboard_lists(unwrapped, args.clipboard_html.read_bytes())
+                    if args.clipboard_html else restore_plain_lists(unwrapped, bridge_exported_gaps=unwrapped != source))
         cleaned = clean_markdown(restored, preserve_layout=args.preserve_layout or restored != source)
         # 禁止静默吞掉不能编码的字符。任何编码问题都直接报错。
         args.output.write_bytes(cleaned.encode(args.output_encoding))

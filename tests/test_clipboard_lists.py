@@ -37,7 +37,7 @@ def clean_clipboard(text: str, fragment: str | None) -> str:
         root = Path(temp)
         source = root / "plain.md"
         result = root / "result.md"
-        source.write_text(text, encoding="utf-8")
+        source.write_bytes(text.encode("utf-8"))
         command = [sys.executable, str(CLEANER), str(source), str(result), "--preserve-layout"]
         if fragment is not None:
             rich = root / "clipboard.html"
@@ -108,3 +108,37 @@ class ClipboardListsTest(unittest.TestCase):
             "* **模块 A**\n    * 已有子项\n* **模块 B**\n    * 已有子项\n* **模块 C**\n    * 已有子项\n"
         )
         self.assertEqual(clean_clipboard(source, None), source)
+
+    def test_repairs_serialized_lists_with_escaped_markers_and_blank_lines(self):
+        lines = [
+            "# 测试文档",
+            "",
+            r"\## 项目分组",
+            r"\* \*\*模块 A（准备）\*\*",
+            r"\* 输入描述。",
+            "",
+            "",
+            r"\* \*\*模块 B（验证）\*\*",
+            r"\* 对照数据。",
+            "",
+            r"\* \*\*模块 C（结束）\*\*",
+            r"\* 输出描述。",
+            "",
+            "",
+            r"\## 测试问答",
+            r"1\. \*\*为什么需要校验？\*\*",
+            r"2\. \*\*怎么比较？\*\*",
+            r"\* \*\*步骤\*\*：如下：",
+            r"1\. 检查条件",
+            r"2\. 测量",
+            r"3\. 核对",
+            "",
+            "",
+            r"\* \*\*结论\*\*：保留 $p < 0.05$。",
+        ]
+        serialized = "\r\n".join(line + "\\" for line in lines)
+        result = clean_clipboard(serialized, None)
+        self.assertIn("## 项目分组\n* **模块 A（准备）**\n    * 输入描述。\n\n\n* **模块 B", result)
+        self.assertIn("\n    * **步骤**：如下：\n        1. 检查条件\n        2. 测量\n        3. 核对\n", result)
+        self.assertIn("\n    * **结论**：保留 $p < 0.05$。\n", result)
+        self.assertEqual(clean_clipboard(result, None), result)
