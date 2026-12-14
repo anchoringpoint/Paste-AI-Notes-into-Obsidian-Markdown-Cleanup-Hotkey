@@ -1,6 +1,7 @@
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -52,6 +53,31 @@ def clean_clipboard(text: str, fragment: str | None) -> str:
 
 
 class ClipboardListsTest(unittest.TestCase):
+    def test_worker_handles_two_requests_and_exits_when_input_closes(self):
+        with tempfile.TemporaryDirectory(prefix="测试 ") as temp:
+            root = Path(temp)
+            with subprocess.Popen(
+                [sys.executable, "-I", str(CLEANER), "--worker", str(root)],
+                stdin=subprocess.PIPE, text=True,
+            ) as worker:
+                try:
+                    for name, rich in (("mdc001.tmp", True), ("mdc002.tmp", False)):
+                        (root / name).write_bytes((FLAT if rich else EXPECTED).encode("utf-8"))
+                        if rich:
+                            (root / (name + ".html")).write_bytes(clipboard_html(FRAGMENT))
+                        worker.stdin.write(f"{name}|1|{int(rich)}\n")
+                        worker.stdin.flush()
+                        output = root / (name + ".md")
+                        deadline = time.monotonic() + 5
+                        while not output.exists() and worker.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertEqual(output.read_text(encoding="utf-8-sig"), EXPECTED)
+                    worker.stdin.close()
+                    self.assertEqual(worker.wait(timeout=5), 0)
+                finally:
+                    if worker.poll() is None:
+                        worker.kill()
+
     def test_restores_three_levels_numbers_and_continuation(self):
         self.assertEqual(clean_clipboard(FLAT, FRAGMENT), EXPECTED)
         self.assertEqual(clean_clipboard(EXPECTED, FRAGMENT), EXPECTED)

@@ -4,14 +4,18 @@
 #InstallKeybdHook
 SendMode Input
 SetWorkingDir %A_ScriptDir%
+OnExit("CloseCleaner")
+SetTimer, WarmMarkdownCleaner, -50
 
 ^!m::
     window := WinExist("A")
-    KeyWait, m
-    KeyWait, Ctrl
-    KeyWait, Alt
     if WinActive("ahk_id " window)
         CleanSelectionOrClipboard(window)
+    KeyWait, m
+return
+
+WarmMarkdownCleaner:
+    GetCleanerWorker(ResolvePython(), false)
 return
 
 CleanSelectionOrClipboard(window) {
@@ -99,6 +103,7 @@ RunMarkdownCleaner(text, ByRef cleaned, ByRef errorMessage := "", preserveLayout
     input := StrGet(&tempName, "UTF-16")
     output := input ".md"
     htmlFile := input ".html"
+    pending := input ".pending"
     try {
         file := FileOpen(input, "w", "UTF-8")
         if !IsObject(file)
@@ -107,23 +112,27 @@ RunMarkdownCleaner(text, ByRef cleaned, ByRef errorMessage := "", preserveLayout
         file.Close()
 
         python := ResolvePython()
-        command := QuoteArg(python) " " QuoteArg(A_ScriptDir "\clean_md.py") " " QuoteArg(input) " " QuoteArg(output)
-        if preserveLayout
-            command .= " --preserve-layout"
+        useHtml := false
         if htmlSize {
             file := FileOpen(htmlFile, "w")
             if IsObject(file) {
                 bytesWritten := file.RawWrite(&clipboardHtml, htmlSize)
                 file.Close()
-                if (bytesWritten = htmlSize)
-                    command .= " --clipboard-html " QuoteArg(htmlFile)
+                useHtml := bytesWritten = htmlSize
             }
         }
-        RunWait, %command%, %A_ScriptDir%, Hide UseErrorLevel
-        exitCode := ErrorLevel
-        if (exitCode != 0) {
-            errorMessage := "无法运行 Markdown 清理。`nPython: " python "`n退出状态: " exitCode
-            return false
+        if !RunWorkerRequest(python, input, output, preserveLayout, useHtml) {
+            command := QuoteArg(python) " " QuoteArg(A_ScriptDir "\clean_md.py") " " QuoteArg(input) " " QuoteArg(output)
+            if preserveLayout
+                command .= " --preserve-layout"
+            if useHtml
+                command .= " --clipboard-html " QuoteArg(htmlFile)
+            RunWait, %command%, %A_ScriptDir%, Hide UseErrorLevel
+            exitCode := ErrorLevel
+            if (exitCode != 0) {
+                errorMessage := "无法运行 Markdown 清理。`nPython: " python "`n退出状态: " exitCode
+                return false
+            }
         }
         errorMessage := "无法读取清理结果。"
         FileRead, cleaned, *P65001 %output%
@@ -131,9 +140,69 @@ RunMarkdownCleaner(text, ByRef cleaned, ByRef errorMessage := "", preserveLayout
     } finally {
         FileDelete, %input%
         FileDelete, %output%
+        if FileExist(pending)
+            FileDelete, %pending%
         if htmlSize
             FileDelete, %htmlFile%
     }
+}
+
+GetCleanerWorker(python, closing) {
+    static worker := "", loadedVersion := ""
+    if closing {
+        if (IsObject(worker) && worker.Status = 0)
+            worker.StdIn.Close()
+        return ""
+    }
+    script := A_ScriptDir "\clean_md.py"
+    FileGetTime, changed, %script%, M
+    FileGetSize, size, %script%
+    version := changed "|" size
+    if (IsObject(worker) && worker.Status = 0) {
+        if (version = loadedVersion)
+            return worker
+        worker.StdIn.Close()
+    }
+
+    SplitPath, python, executable, directory
+    if (!directory || executable != "python.exe")
+        return ""
+    pythonw := directory "\pythonw.exe"
+    if !FileExist(pythonw)
+        return ""
+
+    try {
+        shell := ComObjCreate("WScript.Shell")
+        worker := shell.Exec(QuoteArg(pythonw) " -I " QuoteArg(script) " --worker " QuoteArg(A_Temp))
+        loadedVersion := version
+        return worker
+    } catch {
+        return ""
+    }
+}
+
+CloseCleaner(reason, code) {
+    GetCleanerWorker("", true)
+}
+
+RunWorkerRequest(python, input, output, preserveLayout, useHtml) {
+    worker := GetCleanerWorker(python, false)
+    if !IsObject(worker)
+        return false
+
+    SplitPath, input, requestName
+    try {
+        worker.StdIn.WriteLine(requestName "|" (preserveLayout ? 1 : 0) "|" (useHtml ? 1 : 0))
+        deadline := A_TickCount + 5000
+        while (!FileExist(output) && worker.Status = 0 && A_TickCount < deadline)
+            Sleep, 5
+        if FileExist(output)
+            return true
+    } catch {
+    }
+    if (worker.Status = 0)
+        worker.Terminate()
+    return false
 }
 
 ResolvePython() {
