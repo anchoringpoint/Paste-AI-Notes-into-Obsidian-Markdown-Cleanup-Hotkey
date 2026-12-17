@@ -2,60 +2,79 @@
 #SingleInstance Force
 #MaxThreadsPerHotkey 1
 #InstallKeybdHook
+#ClipboardTimeout 250
 SendMode Input
 SetWorkingDir %A_ScriptDir%
-OnExit("CloseCleaner")
-SetTimer, WarmMarkdownCleaner, -50
 
 ^!m::
     window := WinExist("A")
+    for _, key in ["m", "Alt", "Ctrl"] {
+        KeyWait, %key%, T1
+        if ErrorLevel
+            return
+    }
     if WinActive("ahk_id " window)
-        CleanSelectionOrClipboard(window)
-    KeyWait, m
+        ShowCleanupStatus(CleanSelectionOrClipboard(window))
 return
 
-WarmMarkdownCleaner:
-    GetCleanerWorker(ResolvePython(), false)
+ClearCleanupStatus:
+    ToolTip
 return
+
+ShowCleanupStatus(message) {
+    ToolTip, %message%
+    SetTimer, ClearCleanupStatus, -1800
+}
 
 CleanSelectionOrClipboard(window) {
     WinGet, app, ProcessName, ahk_id %window%
-    clipboardText := ReadClipboardText()
-    htmlSize := clipboardText != "" ? ReadClipboardHtml(clipboardHtml) : 0
     selection := ""
     ; 这些编辑器在没有选区时也可能用 Ctrl+C 复制当前行。
-    if (!RegExMatch(app, "i)^(Obsidian|Code|Code - Insiders|Cursor|Windsurf|VSCodium)\.exe$")
-        || HasTextSelection()) {
+    copiesCurrentLine := RegExMatch(app, "i)^(Obsidian|Code|Code - Insiders|Cursor|Windsurf|VSCodium)\.exe$")
+    if (!copiesCurrentLine || HasTextSelection()) {
         savedClipboard := ClipboardAll
+        if !WinActive("ahk_id " window)
+            return "窗口已切换，本次清理已取消。"
         Clipboard := ""
+        if (DllCall("CountClipboardFormats", "Int") != 0)
+            return "剪贴板暂时被占用，请再按一次。"
         Send ^c
-        ClipWait, 0.7
+        ClipWait, 0.5
         if !ErrorLevel {
             selection := ReadClipboardText()
             if (selection != "")
                 htmlSize := ReadClipboardHtml(clipboardHtml)
         }
         Clipboard := savedClipboard
+        if (copiesCurrentLine && selection = "")
+            return "未能读取选区，请再按一次。"
     }
 
     replaceSelection := selection != ""
-    source := replaceSelection ? selection : clipboardText
+    source := replaceSelection ? selection : ReadClipboardText()
     if (source = "")
-        return
+        return "选区和剪贴板均无可清理的文本。"
+    if !replaceSelection
+        htmlSize := ReadClipboardHtml(clipboardHtml)
 
     sequence := DllCall("GetClipboardSequenceNumber", "UInt")
-    if !RunMarkdownCleaner(source, cleaned, errorMessage, !replaceSelection, clipboardHtml, htmlSize) {
-        MsgBox, 16, Markdown 清理, %errorMessage%
-        return
-    }
+    if !RunMarkdownCleaner(source, cleaned, errorMessage, !replaceSelection, clipboardHtml, htmlSize)
+        return errorMessage
     ; Python 为文档补末尾换行，替换行内选区时保留原选区的结尾。
     if (replaceSelection && !RegExMatch(selection, "[\r\n]$"))
         cleaned := RTrim(cleaned, "`r`n")
-    if (cleaned = "" || DllCall("GetClipboardSequenceNumber", "UInt") != sequence)
-        return
+    if (cleaned = "")
+        return "清理结果为空，已保留原文。"
+    if (DllCall("GetClipboardSequenceNumber", "UInt") != sequence)
+        return "剪贴板已更新，本次清理已取消。"
     Clipboard := cleaned
-    if (replaceSelection && WinActive("ahk_id " window))
+    if (StrReplace(ReadClipboardText(), "`r`n", "`n") != StrReplace(cleaned, "`r`n", "`n"))
+        return "未能写入剪贴板，请再按一次。"
+    if (replaceSelection && WinActive("ahk_id " window)) {
         Send ^v
+        return ""
+    }
+    return "Markdown 已清理，可粘贴。"
 }
 
 ReadClipboardText() {
@@ -103,7 +122,6 @@ RunMarkdownCleaner(text, ByRef cleaned, ByRef errorMessage := "", preserveLayout
     input := StrGet(&tempName, "UTF-16")
     output := input ".md"
     htmlFile := input ".html"
-    pending := input ".pending"
     try {
         file := FileOpen(input, "w", "UTF-8")
         if !IsObject(file)
@@ -121,88 +139,47 @@ RunMarkdownCleaner(text, ByRef cleaned, ByRef errorMessage := "", preserveLayout
                 useHtml := bytesWritten = htmlSize
             }
         }
-        if !RunWorkerRequest(python, input, output, preserveLayout, useHtml) {
-            command := QuoteArg(python) " " QuoteArg(A_ScriptDir "\clean_md.py") " " QuoteArg(input) " " QuoteArg(output)
-            if preserveLayout
-                command .= " --preserve-layout"
-            if useHtml
-                command .= " --clipboard-html " QuoteArg(htmlFile)
-            RunWait, %command%, %A_ScriptDir%, Hide UseErrorLevel
-            exitCode := ErrorLevel
-            if (exitCode != 0) {
-                errorMessage := "无法运行 Markdown 清理。`nPython: " python "`n退出状态: " exitCode
-                return false
-            }
-        }
+        command := QuoteArg(python) " " QuoteArg(A_ScriptDir "\clean_md.py") " " QuoteArg(input) " " QuoteArg(output)
+        if preserveLayout
+            command .= " --preserve-layout"
+        if useHtml
+            command .= " --clipboard-html " QuoteArg(htmlFile)
+        if !RunCleanerProcess(command, errorMessage)
+            return false
         errorMessage := "无法读取清理结果。"
         FileRead, cleaned, *P65001 %output%
         return !ErrorLevel
     } finally {
         FileDelete, %input%
         FileDelete, %output%
-        if FileExist(pending)
-            FileDelete, %pending%
         if htmlSize
             FileDelete, %htmlFile%
     }
 }
 
-GetCleanerWorker(python, closing) {
-    static worker := "", loadedVersion := ""
-    if closing {
-        if (IsObject(worker) && worker.Status = 0)
-            worker.StdIn.Close()
-        return ""
-    }
-    script := A_ScriptDir "\clean_md.py"
-    FileGetTime, changed, %script%, M
-    FileGetSize, size, %script%
-    version := changed "|" size
-    if (IsObject(worker) && worker.Status = 0) {
-        if (version = loadedVersion)
-            return worker
-        worker.StdIn.Close()
-    }
-
-    SplitPath, python, executable, directory
-    if (!directory || executable != "python.exe")
-        return ""
-    pythonw := directory "\pythonw.exe"
-    if !FileExist(pythonw)
-        return ""
-
-    try {
-        shell := ComObjCreate("WScript.Shell")
-        worker := shell.Exec(QuoteArg(pythonw) " -I " QuoteArg(script) " --worker " QuoteArg(A_Temp))
-        loadedVersion := version
-        return worker
-    } catch {
-        return ""
-    }
-}
-
-CloseCleaner(reason, code) {
-    GetCleanerWorker("", true)
-}
-
-RunWorkerRequest(python, input, output, preserveLayout, useHtml) {
-    worker := GetCleanerWorker(python, false)
-    if !IsObject(worker)
+RunCleanerProcess(command, ByRef errorMessage) {
+    Run, %command%, %A_ScriptDir%, Hide UseErrorLevel, pid
+    if (ErrorLevel = "ERROR" || !pid) {
+        errorMessage := "无法启动 Python。"
         return false
-
-    SplitPath, input, requestName
-    try {
-        worker.StdIn.WriteLine(requestName "|" (preserveLayout ? 1 : 0) "|" (useHtml ? 1 : 0))
-        deadline := A_TickCount + 5000
-        while (!FileExist(output) && worker.Status = 0 && A_TickCount < deadline)
-            Sleep, 5
-        if FileExist(output)
-            return true
-    } catch {
     }
-    if (worker.Status = 0)
-        worker.Terminate()
-    return false
+    process := DllCall("OpenProcess", "UInt", 0x101000, "Int", 0, "UInt", pid, "Ptr")
+    try {
+        Process, WaitClose, %pid%, 4
+        if ErrorLevel {
+            RunWait, %A_WinDir%\System32\taskkill.exe /PID %pid% /T /F, , Hide UseErrorLevel
+            errorMessage := "Markdown 清理超时，请再按一次。"
+            return false
+        }
+        if (process && DllCall("GetExitCodeProcess", "Ptr", process, "UInt*", exitCode) && exitCode != 0) {
+            errorMessage := "Markdown 清理失败（Python 退出状态 " exitCode "）。"
+            return false
+        }
+        return true
+    } finally {
+        if process
+            DllCall("CloseHandle", "Ptr", process)
+    }
 }
 
 ResolvePython() {
@@ -231,7 +208,7 @@ QuoteArg(path) {
 
 HasTextSelection() {
     ; UI Automation 的 TextPattern 区分真实选区和长度为零的光标范围。
-    static automation := ComObjCreate("{FF48DBA4-60EF-4201-AA87-54103EEF594E}", "{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}")
+    static automation := CreateSelectionAutomation(350)
     element := pattern := ranges := 0
     try {
         if (!automation || DllCall(UiaMethod(automation, 8), "Ptr", automation, "Ptr*", element) != 0 || !element) ; GetFocusedElement
@@ -258,6 +235,17 @@ HasTextSelection() {
         for _, pointer in [ranges, pattern, element]
             if pointer
                 ObjRelease(pointer)
+    }
+}
+
+CreateSelectionAutomation(timeout) {
+    try {
+        automation := ComObjCreate("{E22AD333-B25F-460C-83D0-0581107395C9}", "{34723AFF-0C9D-49D0-9896-7AB52DF8CD8A}")
+        DllCall(UiaMethod(automation, 61), "Ptr", automation, "UInt", timeout) ; put_ConnectionTimeout
+        DllCall(UiaMethod(automation, 63), "Ptr", automation, "UInt", timeout) ; put_TransactionTimeout
+        return automation
+    } catch {
+        return 0
     }
 }
 

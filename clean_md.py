@@ -18,7 +18,6 @@ import codecs
 import html
 import re
 import string
-import sys
 import unicodedata
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -892,24 +891,6 @@ def clean_source(source: str, clipboard_html: bytes | None, preserve_layout: boo
     return clean_markdown(restored, preserve_layout=preserve_layout or restored != source)
 
 
-def run_worker(directory: Path) -> None:
-    for request in sys.stdin or ():
-        match = re.fullmatch(r"(mdc[0-9a-f]+\.tmp)\|([01])\|([01])", request.rstrip("\r\n"), re.I)
-        if not match:
-            return
-        source_file = directory / match[1]
-        output = source_file.with_suffix(".tmp.md")
-        pending = source_file.with_suffix(".tmp.pending")
-        try:
-            source, _ = read_source(source_file, "auto")
-            clipboard_html = source_file.with_suffix(".tmp.html").read_bytes() if match[3] == "1" else None
-            result = clean_source(source, clipboard_html, match[2] == "1")
-            pending.write_bytes(result.encode("utf-8-sig"))
-            pending.replace(output)
-        except (ValueError, OSError):
-            return
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="清理 Markdown 表格和空行，并修复 Obsidian 粗体格式")
     parser.add_argument("input", nargs="?", type=Path, default=DEFAULT_INPUT)
@@ -935,12 +916,7 @@ def main() -> None:
         help="保留原有空行和分割线，适合清理剪贴板里的文稿",
     )
     parser.add_argument("--clipboard-html", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
-
-    if args.worker is not None:
-        run_worker(args.worker)
-        return
 
     if not args.input.is_file():
         parser.error(f"输入文件不存在：{args.input}")
