@@ -891,6 +891,90 @@ def clean_source(source: str, clipboard_html: bytes | None, preserve_layout: boo
     return clean_markdown(restored, preserve_layout=preserve_layout or restored != source)
 
 
+def read_windows_clipboard(expected_sequence: int, expected_owner: int | None) -> tuple[int, str, bytes | None]:
+    import ctypes as ct
+    import time
+
+    user = ct.WinDLL("user32", use_last_error=True)
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    handle = ct.c_void_p
+    user.OpenClipboard.argtypes = [handle]
+    user.GetClipboardData.argtypes = [ct.c_uint]
+    user.GetClipboardData.restype = handle
+    user.GetClipboardSequenceNumber.restype = ct.c_uint32
+    user.GetClipboardOwner.restype = handle
+    user.IsClipboardFormatAvailable.argtypes = [ct.c_uint]
+    user.RegisterClipboardFormatW.argtypes = [ct.c_wchar_p]
+    kernel.GlobalSize.argtypes = [handle]
+    kernel.GlobalSize.restype = ct.c_size_t
+    kernel.GlobalLock.argtypes = [handle]
+    kernel.GlobalLock.restype = handle
+    kernel.GlobalUnlock.argtypes = [handle]
+
+    def read_format(format_id: int) -> bytes | None:
+        if not format_id or not user.IsClipboardFormatAvailable(format_id):
+            return None
+        data = user.GetClipboardData(format_id)
+        if not data:
+            raise OSError("无法读取剪贴板格式")
+        length = kernel.GlobalSize(data)
+        if not length or length > 16 * 1024 * 1024:
+            raise OSError("剪贴板格式大小超限")
+        pointer = kernel.GlobalLock(data)
+        if not pointer:
+            raise OSError("无法访问剪贴板数据")
+        try:
+            return ct.string_at(pointer, length)
+        finally:
+            kernel.GlobalUnlock(data)
+
+    deadline = time.monotonic() + 0.25
+    while not user.OpenClipboard(None):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("剪贴板被占用")
+        time.sleep(0.01)
+    try:
+        owner = user.GetClipboardOwner() or 0
+        if expected_owner is not None and (
+            owner != expected_owner or (not owner and user.GetClipboardSequenceNumber() != expected_sequence)
+        ):
+            raise InterruptedError("剪贴板已更新")
+        plain = read_format(13)
+        if not plain:
+            raise LookupError("剪贴板没有文本")
+        source = plain[:len(plain) & ~1].decode("utf-16-le", errors="surrogatepass").partition("\0")[0]
+        if not source:
+            raise LookupError("剪贴板没有文本")
+        rich = read_format(user.RegisterClipboardFormatW("HTML Format"))
+        return user.GetClipboardSequenceNumber(), source, rich
+    finally:
+        user.CloseClipboard()
+
+
+def clean_windows_clipboard(sequence: int, owner: int, output: Path, preserve_layout: bool) -> int:
+    from ctypes import windll
+
+    try:
+        sequence, source, rich = read_windows_clipboard(sequence, owner)
+        result = clean_source(source, rich, preserve_layout)
+        if (windll.user32.GetClipboardSequenceNumber() & 0xFFFFFFFF) != sequence:
+            sequence, current, current_rich = read_windows_clipboard(sequence, None)
+            if source.replace("\r\n", "\n") != current.replace("\r\n", "\n") or current_rich not in (None, rich):
+                return 10
+    except InterruptedError:
+        return 10
+    except LookupError:
+        return 11
+    except TimeoutError:
+        return 12
+    except OSError:
+        return 13
+    if not preserve_layout and not source.endswith(("\r", "\n")):
+        result = result.rstrip("\r\n")
+    output.write_bytes(f"{sequence}\n{result}".encode("utf-8-sig"))
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="清理 Markdown 表格和空行，并修复 Obsidian 粗体格式")
     parser.add_argument("input", nargs="?", type=Path, default=DEFAULT_INPUT)
@@ -916,7 +1000,12 @@ def main() -> None:
         help="保留原有空行和分割线，适合清理剪贴板里的文稿",
     )
     parser.add_argument("--clipboard-html", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--clipboard", type=int, nargs=2, metavar=("SEQUENCE", "OWNER"), help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    if args.clipboard is not None:
+        sequence, owner = args.clipboard
+        raise SystemExit(clean_windows_clipboard(sequence, owner, args.output, args.preserve_layout))
 
     if not args.input.is_file():
         parser.error(f"输入文件不存在：{args.input}")

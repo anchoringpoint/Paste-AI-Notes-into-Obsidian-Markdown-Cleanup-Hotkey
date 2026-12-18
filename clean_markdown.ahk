@@ -2,19 +2,35 @@
 #SingleInstance Force
 #MaxThreadsPerHotkey 1
 #InstallKeybdHook
-#ClipboardTimeout 250
 SendMode Input
+SetBatchLines, -1
 SetWorkingDir %A_ScriptDir%
 
 ^!m::
+    TraceCleanup("hotkey")
     window := WinExist("A")
     for _, key in ["m", "Alt", "Ctrl"] {
         KeyWait, %key%, T1
-        if ErrorLevel
+        if ErrorLevel {
+            ShowCleanupStatus("请松开快捷键后再试。")
+            TraceCleanup("release_timeout " key)
             return
+        }
     }
-    if WinActive("ahk_id " window)
-        ShowCleanupStatus(CleanSelectionOrClipboard(window))
+    if !WinActive("ahk_id " window) {
+        ShowCleanupStatus("窗口已切换，本次清理已取消。")
+        TraceCleanup("focus_changed")
+        return
+    }
+    SetTimer, ShowCleanupProgress, -220
+    status := CleanSelectionOrClipboard(window)
+    SetTimer, ShowCleanupProgress, Off
+    ShowCleanupStatus(status)
+    TraceCleanup("finished " status)
+return
+
+ShowCleanupProgress:
+    ToolTip, 正在清理 Markdown…
 return
 
 ClearCleanupStatus:
@@ -26,137 +42,151 @@ ShowCleanupStatus(message) {
     SetTimer, ClearCleanupStatus, -1800
 }
 
+TraceCleanup(stage) {
+    if FileExist(A_ScriptDir "\clean_markdown.trace")
+        FileAppend, % A_Now " " DllCall("GetTickCount64", "UInt64") " " stage Chr(10), %A_Temp%\paste-ai-notes-timing.log, UTF-8
+}
+
 CleanSelectionOrClipboard(window) {
     WinGet, app, ProcessName, ahk_id %window%
-    selection := ""
-    ; 这些编辑器在没有选区时也可能用 Ctrl+C 复制当前行。
+    WinGet, appPid, PID, ahk_id %window%
+    TraceCleanup("focus " app)
     copiesCurrentLine := RegExMatch(app, "i)^(Obsidian|Code|Code - Insiders|Cursor|Windsurf|VSCodium)\.exe$")
-    if (!copiesCurrentLine || HasTextSelection()) {
-        savedClipboard := ClipboardAll
+    browser := RegExMatch(app, "i)^(chrome|msedge|firefox|brave|vivaldi|opera)\.exe$")
+    selection := (copiesCurrentLine || browser) ? TextSelectionState() : -1
+    TraceCleanup("selection " selection)
+    replaceSelection := false
+    sequence := ClipboardSequence()
+    ownsText := ClipboardOwnedBy(appPid) && DllCall("IsClipboardFormatAvailable", "UInt", 13)
+    if (selection = 1 || (selection = -1 && !copiesCurrentLine && !ownsText)) {
         if !WinActive("ahk_id " window)
             return "窗口已切换，本次清理已取消。"
-        Clipboard := ""
-        if (DllCall("CountClipboardFormats", "Int") != 0)
-            return "剪贴板暂时被占用，请再按一次。"
         Send ^c
-        ClipWait, 0.5
-        if !ErrorLevel {
-            selection := ReadClipboardText()
-            if (selection != "")
-                htmlSize := ReadClipboardHtml(clipboardHtml)
-        }
-        Clipboard := savedClipboard
-        if (copiesCurrentLine && selection = "")
+        copyTimeout := selection = 1 ? 500 : 180
+        replaceSelection := WaitForClipboardCopy(sequence, copyTimeout)
+        TraceCleanup("copy_changed " replaceSelection)
+        if (replaceSelection && !ClipboardOwnedBy(appPid))
+            return "剪贴板已更新，本次清理已取消。"
+        if (selection = 1 && !replaceSelection)
             return "未能读取选区，请再按一次。"
     }
-
-    replaceSelection := selection != ""
-    source := replaceSelection ? selection : ReadClipboardText()
-    if (source = "")
+    inputStamp := LastInputStamp()
+    if !DllCall("IsClipboardFormatAvailable", "UInt", 13)
         return "选区和剪贴板均无可清理的文本。"
-    if !replaceSelection
-        htmlSize := ReadClipboardHtml(clipboardHtml)
-
-    sequence := DllCall("GetClipboardSequenceNumber", "UInt")
-    if !RunMarkdownCleaner(source, cleaned, errorMessage, !replaceSelection, clipboardHtml, htmlSize)
+    owner := DllCall("GetClipboardOwner", "Ptr")
+    TraceCleanup("cleaner_start")
+    if !RunClipboardCleaner(sequence, owner, !replaceSelection, cleaned, snapshot, errorMessage)
         return errorMessage
-    ; Python 为文档补末尾换行，替换行内选区时保留原选区的结尾。
-    if (replaceSelection && !RegExMatch(selection, "[\r\n]$"))
-        cleaned := RTrim(cleaned, "`r`n")
+    TraceCleanup("cleaner_done")
     if (cleaned = "")
         return "清理结果为空，已保留原文。"
-    if (DllCall("GetClipboardSequenceNumber", "UInt") != sequence)
-        return "剪贴板已更新，本次清理已取消。"
-    Clipboard := cleaned
-    if (StrReplace(ReadClipboardText(), "`r`n", "`n") != StrReplace(cleaned, "`r`n", "`n"))
-        return "未能写入剪贴板，请再按一次。"
-    if (replaceSelection && WinActive("ahk_id " window)) {
+    if !WriteCleanedClipboard(cleaned, snapshot, errorMessage)
+        return errorMessage
+    if (replaceSelection && LastInputStamp() = inputStamp && WinActive("ahk_id " window)
+            && DllCall("GetClipboardOwner", "Ptr") = A_ScriptHwnd) {
         Send ^v
-        return ""
+        return "Markdown 选区已清理。"
     }
     return "Markdown 已清理，可粘贴。"
 }
 
-ReadClipboardText() {
-    ; CF_UNICODETEXT。剪贴板只有图片或文件时保留原数据。
-    return DllCall("IsClipboardFormatAvailable", "UInt", 13) ? Clipboard : ""
+ClipboardSequence() {
+    return DllCall("GetClipboardSequenceNumber", "UInt")
 }
 
-ReadClipboardHtml(ByRef data) {
-    static htmlFormat := DllCall("RegisterClipboardFormatW", "WStr", "HTML Format", "UInt")
-    if (!htmlFormat || !DllCall("IsClipboardFormatAvailable", "UInt", htmlFormat))
-        return 0
-    Loop, 4 {
-        if (opened := DllCall("OpenClipboard", "Ptr", 0))
-            break
+LastInputStamp() {
+    VarSetCapacity(info, 8, 0)
+    NumPut(8, info, "UInt")
+    return DllCall("GetLastInputInfo", "Ptr", &info) ? NumGet(info, 4, "UInt") : 0
+}
+
+WaitForClipboardCopy(ByRef sequence, timeout) {
+    deadline := DllCall("GetTickCount64", "UInt64") + timeout
+    Loop {
+        current := ClipboardSequence()
+        if (current != sequence) {
+            sequence := current
+            return true
+        }
+        if (DllCall("GetTickCount64", "UInt64") >= deadline)
+            return false
         Sleep, 10
     }
-    if !opened
-        return 0
-    handle := pointer := 0
+}
+
+ClipboardOwnedBy(pid) {
+    owner := DllCall("GetClipboardOwner", "Ptr")
+    if !owner
+        return false
+    DllCall("GetWindowThreadProcessId", "Ptr", owner, "UInt*", ownerPid)
+    return ownerPid = pid
+}
+
+WriteCleanedClipboard(text, expectedSequence, ByRef message) {
+    text := StrReplace(StrReplace(text, "`r`n", "`n"), "`n", "`r`n")
+    length := StrPut(text, "UTF-16")
+    data := DllCall("GlobalAlloc", "UInt", 0x42, "UPtr", length * 2, "Ptr")
+    message := "未能写入剪贴板，请再按一次。"
+    if !data
+        return false
+    opened := false
     try {
-        handle := DllCall("GetClipboardData", "UInt", htmlFormat, "Ptr")
-        if !handle
-            return 0
-        size := DllCall("GlobalSize", "Ptr", handle, "UPtr")
-        if (!size || size > 16 * 1024 * 1024)
-            return 0
-        pointer := DllCall("GlobalLock", "Ptr", handle, "Ptr")
+        pointer := DllCall("GlobalLock", "Ptr", data, "Ptr")
         if !pointer
-            return 0
-        VarSetCapacity(data, size, 0)
-        DllCall("RtlMoveMemory", "Ptr", &data, "Ptr", pointer, "UPtr", size)
-        return size
+            return false
+        StrPut(text, pointer, length, "UTF-16")
+        DllCall("GlobalUnlock", "Ptr", data)
+        deadline := DllCall("GetTickCount64", "UInt64") + 250
+        while !(opened := DllCall("OpenClipboard", "Ptr", A_ScriptHwnd)) {
+            if (DllCall("GetTickCount64", "UInt64") >= deadline) {
+                message := "剪贴板暂时被占用，请再按一次。"
+                return false
+            }
+            Sleep, 10
+        }
+        if (ClipboardSequence() != expectedSequence) {
+            message := "剪贴板已更新，本次清理已取消。"
+            return false
+        }
+        if (!DllCall("EmptyClipboard") || !DllCall("SetClipboardData", "UInt", 13, "Ptr", data, "Ptr"))
+            return false
+        data := 0
+        return true
     } finally {
-        if pointer
-            DllCall("GlobalUnlock", "Ptr", handle)
-        DllCall("CloseClipboard")
+        if opened
+            DllCall("CloseClipboard")
+        if data
+            DllCall("GlobalFree", "Ptr", data, "Ptr")
     }
 }
 
-RunMarkdownCleaner(text, ByRef cleaned, ByRef errorMessage := "", preserveLayout := false, ByRef clipboardHtml := "", htmlSize := 0) {
+RunClipboardCleaner(sequence, owner, preserveLayout, ByRef cleaned, ByRef snapshot, ByRef errorMessage) {
     VarSetCapacity(tempName, 520, 0)
     errorMessage := "无法创建清理所需的临时文件。"
     if !DllCall("GetTempFileNameW", "WStr", A_Temp, "WStr", "mdc", "UInt", 0, "Ptr", &tempName)
         return false
-    input := StrGet(&tempName, "UTF-16")
-    output := input ".md"
-    htmlFile := input ".html"
+    output := StrGet(&tempName, "UTF-16")
     try {
-        file := FileOpen(input, "w", "UTF-8")
-        if !IsObject(file)
-            return false
-        file.Write(text)
-        file.Close()
-
         python := ResolvePython()
-        useHtml := false
-        if htmlSize {
-            file := FileOpen(htmlFile, "w")
-            if IsObject(file) {
-                bytesWritten := file.RawWrite(&clipboardHtml, htmlSize)
-                file.Close()
-                useHtml := bytesWritten = htmlSize
-            }
-        }
-        command := QuoteArg(python) " " QuoteArg(A_ScriptDir "\clean_md.py") " " QuoteArg(input) " " QuoteArg(output)
+        command := QuoteArg(python) " -I " QuoteArg(A_ScriptDir "\clean_md.py") " " QuoteArg(output)
+            . " " QuoteArg(output) " --clipboard " sequence " " owner
         if preserveLayout
             command .= " --preserve-layout"
-        if useHtml
-            command .= " --clipboard-html " QuoteArg(htmlFile)
         if !RunCleanerProcess(command, errorMessage)
             return false
-        errorMessage := "无法读取清理结果。"
-        FileRead, cleaned, *P65001 %output%
-        return !ErrorLevel
+        FileRead, response, *P65001 %output%
+        newline := InStr(response, "`n")
+        if (ErrorLevel || !newline || !RegExMatch(SubStr(response, 1, newline - 1), "^\d+$")) {
+            errorMessage := "无法读取清理结果。"
+            return false
+        }
+        snapshot := SubStr(response, 1, newline - 1) + 0
+        cleaned := SubStr(response, newline + 1)
+        return true
     } finally {
-        FileDelete, %input%
         FileDelete, %output%
-        if htmlSize
-            FileDelete, %htmlFile%
     }
 }
-
 RunCleanerProcess(command, ByRef errorMessage) {
     Run, %command%, %A_ScriptDir%, Hide UseErrorLevel, pid
     if (ErrorLevel = "ERROR" || !pid) {
@@ -165,14 +195,25 @@ RunCleanerProcess(command, ByRef errorMessage) {
     }
     process := DllCall("OpenProcess", "UInt", 0x101000, "Int", 0, "UInt", pid, "Ptr")
     try {
-        Process, WaitClose, %pid%, 4
-        if ErrorLevel {
+        if process {
+            deadline := DllCall("GetTickCount64", "UInt64") + 3500
+            while (DllCall("WaitForSingleObject", "Ptr", process, "UInt", 0, "UInt") = 258
+                    && DllCall("GetTickCount64", "UInt64") < deadline)
+                Sleep, 10
+            timedOut := DllCall("WaitForSingleObject", "Ptr", process, "UInt", 0, "UInt") = 258
+        } else {
+            Process, WaitClose, %pid%, 3.5
+            timedOut := ErrorLevel != 0
+        }
+        if timedOut {
             RunWait, %A_WinDir%\System32\taskkill.exe /PID %pid% /T /F, , Hide UseErrorLevel
             errorMessage := "Markdown 清理超时，请再按一次。"
             return false
         }
         if (process && DllCall("GetExitCodeProcess", "Ptr", process, "UInt*", exitCode) && exitCode != 0) {
-            errorMessage := "Markdown 清理失败（Python 退出状态 " exitCode "）。"
+            static failures := {10: "剪贴板已更新，本次清理已取消。", 11: "剪贴板没有可清理的文本。"
+                , 12: "剪贴板暂时被占用，请再按一次。", 13: "无法读取剪贴板格式，请再复制一次。"}
+            errorMessage := failures.HasKey(exitCode) ? failures[exitCode] : "Markdown 清理失败（Python 退出状态 " exitCode "）。"
             return false
         }
         return true
@@ -206,21 +247,21 @@ QuoteArg(path) {
     return Chr(34) path Chr(34)
 }
 
-HasTextSelection() {
+TextSelectionState() {
     ; UI Automation 的 TextPattern 区分真实选区和长度为零的光标范围。
     static automation := CreateSelectionAutomation(350)
     element := pattern := ranges := 0
     try {
         if (!automation || DllCall(UiaMethod(automation, 8), "Ptr", automation, "Ptr*", element) != 0 || !element) ; GetFocusedElement
-            return false
+            return -1
         VarSetCapacity(textPatternIid, 16, 0)
         DllCall("ole32\CLSIDFromString", "WStr", "{32EBA289-3583-42C9-9C59-3B6D9A1E9B6A}", "Ptr", &textPatternIid)
         if (DllCall(UiaMethod(element, 14), "Ptr", element, "Int", 10014, "Ptr", &textPatternIid, "Ptr*", pattern) != 0 || !pattern) ; GetCurrentPatternAs
-            return false
+            return -1
         if (DllCall(UiaMethod(pattern, 5), "Ptr", pattern, "Ptr*", ranges) != 0 || !ranges) ; GetSelection
-            return false
+            return -1
         if (DllCall(UiaMethod(ranges, 3), "Ptr", ranges, "Int*", count) != 0) ; Length
-            return false
+            return -1
         Loop, %count% {
             range := 0
             if (DllCall(UiaMethod(ranges, 4), "Ptr", ranges, "Int", A_Index - 1, "Ptr*", range) != 0 || !range) ; GetElement
@@ -228,9 +269,9 @@ HasTextSelection() {
             result := DllCall(UiaMethod(range, 5), "Ptr", range, "Int", 0, "Ptr", range, "Int", 1, "Int*", distance) ; CompareEndpoints
             ObjRelease(range)
             if (result = 0 && distance != 0)
-                return true
+                return 1
         }
-        return false
+        return 0
     } finally {
         for _, pointer in [ranges, pattern, element]
             if pointer
