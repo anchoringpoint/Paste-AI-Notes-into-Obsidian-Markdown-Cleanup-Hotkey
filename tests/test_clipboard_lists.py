@@ -52,6 +52,13 @@ def clean_clipboard(text: str, fragment: str | None) -> str:
 
 
 class ClipboardListsTest(unittest.TestCase):
+    def test_separates_compact_tables_from_surrounding_paragraphs(self):
+        table = "|并发|EAGLE-3 Tree|DSpark|VisHead-Spec|\n|---|--:|--:|--:|\n|1|2.34×|2.26×|2.24×|"
+        source = f"目前最直接的实验依据来自 VisHead-Spec。\n{table}\n后续需要核对。\n"
+        expected = f"目前最直接的实验依据来自 VisHead-Spec。\n\n{table}\n\n后续需要核对。\n"
+        self.assertEqual(clean_clipboard(source, None), expected)
+        self.assertEqual(clean_clipboard(expected, None), expected)
+
     def test_restores_three_levels_numbers_and_continuation(self):
         self.assertEqual(clean_clipboard(FLAT, FRAGMENT), EXPECTED)
         self.assertEqual(clean_clipboard(EXPECTED, FRAGMENT), EXPECTED)

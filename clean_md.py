@@ -199,7 +199,7 @@ def is_table_separator(line: str) -> bool:
         return False
     columns = [item.strip() for item in body.strip("|").split("|")]
     return len(columns) >= 1 and all(
-        re.fullmatch(r":?-{3,}:?", col) for col in columns
+        re.fullmatch(r":?-{2,}:?", col) for col in columns
     )
 
 
