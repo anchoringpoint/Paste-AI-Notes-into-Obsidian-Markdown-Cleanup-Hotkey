@@ -286,22 +286,29 @@ def normalize_lines(text: str, *, preserve_layout: bool = False) -> tuple[list[s
     lines: list[str] = []
     flags: list[bool] = []
     list_depth = None
+    paragraph_has_quote = False
 
     for i, line in enumerate(original):
         depth, body = quote_parts(line)
+        paragraph_has_quote = paragraph_has_quote or depth > 0
         if protected[i]:
             lines.append(line)
             flags.append(True)
             continue
 
-        # 只删除真正的空行；|  |、|  |  | 这样的空白单元格必须原样保留。
-        # 即使它出现在表格第一行（空表头），也不能把它当作空行。
-        if preserve_layout and is_blank(line):
-            lines.append(line)
-            flags.append(False)
+        next_line = original[i + 1] if i + 1 < len(original) else ""
+        next_depth, next_body = quote_parts(next_line)
+        if is_blank(line):
+            # 引用中的续行可以省略 >，要保留原有的引用边界。
+            quote_boundary = lines and lines[-1].strip() and (paragraph_has_quote or next_depth > 0)
+            if preserve_layout or depth or quote_boundary:
+                lines.append(line if preserve_layout or depth else "")
+                flags.append(False)
+            if not depth:
+                paragraph_has_quote = False
             continue
         if not is_empty_cell_row(line) and (
-            is_blank(line) or SPACER_ENTITY.fullmatch(body) or line.strip() == OLD_BOUNDARY
+            SPACER_ENTITY.fullmatch(body) or line.strip() == OLD_BOUNDARY
         ):
             continue
 
@@ -327,8 +334,6 @@ def normalize_lines(text: str, *, preserve_layout: bool = False) -> tuple[list[s
             body = SPACE_ENTITY.sub(" ", escaped_bullet["indent"]) + "*" + body[escaped_bullet.end():]
 
         # 列表行末的反斜杠在下一个列表项或空白行之前没有内容可换行。
-        next_line = original[i + 1] if i + 1 < len(original) else ""
-        next_depth, next_body = quote_parts(next_line)
         followed_by_blank = not next_body.strip() or bool(SPACER_ENTITY.fullmatch(next_body))
         exported_list_break = exported and depth == next_depth and EXPORTED_LIST.match(next_body)
         list_item = LIST_MARKER.match(body)

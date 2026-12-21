@@ -32,13 +32,15 @@ def clipboard_html(fragment: str) -> bytes:
     return header.format(start_html, end_fragment + len(suffix), start_fragment, end_fragment).encode() + prefix + html + suffix + b"\0"
 
 
-def clean_clipboard(text: str, fragment: str | None) -> str:
+def clean_clipboard(text: str, fragment: str | None, *, preserve_layout: bool = True) -> str:
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         source = root / "plain.md"
         result = root / "result.md"
         source.write_bytes(text.encode("utf-8"))
-        command = [sys.executable, str(CLEANER), str(source), str(result), "--preserve-layout"]
+        command = [sys.executable, str(CLEANER), str(source), str(result)]
+        if preserve_layout:
+            command.append("--preserve-layout")
         if fragment is not None:
             rich = root / "clipboard.html"
             rich.write_bytes(clipboard_html(fragment))
@@ -52,6 +54,13 @@ def clean_clipboard(text: str, fragment: str | None) -> str:
 
 
 class ClipboardListsTest(unittest.TestCase):
+    def test_keeps_quote_boundaries_when_compacting_selection(self):
+        source = "作者依赖一个假设。\n\n\n> 引用的第一段。\n>\n> 引用的第二段。\n续行。\n\n\n普通正文。\n"
+        expected = "作者依赖一个假设。\n\n> 引用的第一段。\n>\n> 引用的第二段。\n续行。\n\n普通正文。\n"
+        self.assertEqual(clean_clipboard(source, None, preserve_layout=False), expected)
+        self.assertEqual(clean_clipboard(expected, None, preserve_layout=False), expected)
+        self.assertEqual(clean_clipboard(source, None), source)
+
     def test_separates_compact_tables_from_surrounding_paragraphs(self):
         table = "|并发|EAGLE-3 Tree|DSpark|VisHead-Spec|\n|---|--:|--:|--:|\n|1|2.34×|2.26×|2.24×|"
         source = f"目前最直接的实验依据来自 VisHead-Spec。\n{table}\n后续需要核对。\n"
