@@ -208,9 +208,21 @@ def is_table_row(line: str) -> bool:
     return bool(re.search(r"(?<!\\)\|", body)) and body.strip() != ""
 
 
-def protected_lines(lines: list[str]) -> list[bool]:
-    """标记 YAML、围栏代码及独立的 Obsidian 公式和注释块。"""
+def wraps_mermaid(lines: list[str], start: int, end: int) -> bool:
+    if not re.fullmatch(r" {0,3}`{4,}[ \t]*", lines[start]):
+        return False
+    inner = [line.rstrip() for line in lines[start + 1:end] if line.strip()]
+    return (
+        len(inner) >= 3
+        and re.fullmatch(r" {0,3}```[ \t]*mermaid", inner[0], re.IGNORECASE) is not None
+        and re.fullmatch(r" {0,3}```", inner[-1]) is not None
+        and not any(line.lstrip().startswith("```") for line in inner[1:-1])
+    )
+
+
+def scan_blocks(lines: list[str]) -> tuple[list[bool], set[int]]:
     protected = [False] * len(lines)
+    redundant_fences: set[int] = set()
     yaml_end = None
     if lines and lines[0].lstrip("\ufeff").strip() == "---":
         for i in range(1, len(lines)):
@@ -222,6 +234,7 @@ def protected_lines(lines: list[str]) -> list[bool]:
             protected[i] = True
 
     fence_char = None
+    fence_start = 0
     fence_width = 0
     fence_depth = 0
     fence_in_list = False
@@ -239,6 +252,8 @@ def protected_lines(lines: list[str]) -> list[bool]:
                 rf"[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_width},}}[ \t]*",
                 body,
             ):
+                if fence_width >= 4 and wraps_mermaid(lines, fence_start, i):
+                    redundant_fences.update((fence_start, i))
                 fence_char = None
             continue
 
@@ -268,12 +283,13 @@ def protected_lines(lines: list[str]) -> list[bool]:
         match = FENCE_OPEN.match(fence_body)
         if match and (match.group(1)[0] == "~" or "`" not in match.group(2)):
             protected[i] = True
+            fence_start = i
             fence_char = match.group(1)[0]
             fence_width = len(match.group(1))
             fence_depth = depth
             fence_in_list = list_depth == depth
 
-    return protected
+    return protected, redundant_fences
 
 
 OLD_BOUNDARY = "<!-- -->"  # 兼容清除旧版本自动插入的分隔注释
@@ -282,13 +298,15 @@ OLD_BOUNDARY = "<!-- -->"  # 兼容清除旧版本自动插入的分隔注释
 def normalize_lines(text: str, *, preserve_layout: bool = False) -> tuple[list[str], list[bool]]:
     """清理分隔符和行内格式，按需保留原有空行。"""
     original = text.splitlines()
-    protected = protected_lines(original)
+    protected, redundant_fences = scan_blocks(original)
     lines: list[str] = []
     flags: list[bool] = []
     list_depth = None
     paragraph_has_quote = False
 
     for i, line in enumerate(original):
+        if i in redundant_fences:
+            continue
         depth, body = quote_parts(line)
         paragraph_has_quote = paragraph_has_quote or depth > 0
         if protected[i]:
@@ -563,7 +581,7 @@ def restore_clipboard_lists(text: str, clipboard_html: bytes) -> str:
         item.indent -= base_indent
 
     lines = text.splitlines()
-    protected = protected_lines(lines)
+    protected, _ = scan_blocks(lines)
     _, table_rows, _ = find_tables(lines, protected)
     keys = {item.key for item in outline}
     candidates = []
@@ -772,7 +790,7 @@ def restore_flat_questions(lines: list[str]) -> None:
 def restore_plain_lists(text: str, *, bridge_exported_gaps: bool = False) -> str:
     lines = text.splitlines(keepends=True)
     bodies = [line.rstrip("\r\n") for line in lines]
-    protected = protected_lines(bodies)
+    protected, _ = scan_blocks(bodies)
     _, table_rows, _ = find_tables(bodies, protected)
     start = 0
     for end, line in enumerate([*bodies, ""]):

@@ -54,6 +54,27 @@ def clean_clipboard(text: str, fragment: str | None, *, preserve_layout: bool = 
 
 
 class ClipboardListsTest(unittest.TestCase):
+    def test_removes_only_the_outer_fence_of_a_mermaid_diagram(self):
+        diagram = "```mermaid\nflowchart TD\n    A[合并去重] --> B[提取候选权重子矩阵]\n    style B fill:#c8e6c9\n```"
+        source = f"反向传播。\n\n````\n{diagram}\n````\n\n矩阵运算。\n"
+        expected = f"反向传播。\n\n{diagram}\n\n矩阵运算。\n"
+        self.assertEqual(clean_clipboard(source, None), expected)
+        self.assertEqual(clean_clipboard(expected, None), expected)
+        self.assertEqual(clean_clipboard(source, None, preserve_layout=False), expected.replace("\n\n", "\n"))
+
+    def test_preserves_literal_code_examples_and_incomplete_fences(self):
+        diagram = "```mermaid\nflowchart TD\n    A --> B\n```"
+        for source in (
+            f"````markdown\n{diagram}\n````\n",
+            f"````\n示例\n{diagram}\n````\n",
+            f"````\n{diagram}\n{diagram}\n````\n",
+            f"````\n{diagram}\n",
+            "````\n```python\nprint(1)\n```\n````\n",
+            "````\nprint(1)\n````\n",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(clean_clipboard(source, None), source)
+
     def test_keeps_quote_boundaries_when_compacting_selection(self):
         source = "作者依赖一个假设。\n\n\n> 引用的第一段。\n>\n> 引用的第二段。\n续行。\n\n\n普通正文。\n"
         expected = "作者依赖一个假设。\n\n> 引用的第一段。\n>\n> 引用的第二段。\n续行。\n\n普通正文。\n"
